@@ -1,0 +1,42 @@
+name: supernova-satellite
+label: Supernova satellites
+kind: platform
+version: 0.1.0
+description: >
+  Voice satellites (smart speakers) for Hermes. Runs the Supernova satellite TCP server
+  (port 10400) so the existing supernova_satellite_linux and M5 Atom Echo clients talk to
+  Hermes unchanged: wake word or button, local VAD and Whisper, spoken replies, barge-in,
+  hang-up, and announcements from cron or send_message.
+author: Jesse
+provides_tools:
+  - end_conversation
+requires_env: []
+optional_env:
+  - name: SUPERNOVA_SATELLITE_ENABLED
+    description: "Start the satellite server with the gateway (true/false)"
+    prompt: "Enable Supernova satellites?"
+    password: false
+  - name: SUPERNOVA_SATELLITE_PORT
+    description: "TCP port the satellites connect to (default 10400)"
+    prompt: "Satellite port"
+    password: false
+  - name: SUPERNOVA_SATELLITE_ALLOWED_USERS
+    description: "Comma-separated satellite ids (their HELO id) allowed to talk to the agent"
+    prompt: "Allowed satellite ids"
+    password: false
+  - name: SUPERNOVA_SATELLITE_ALLOW_ALL_USERS
+    description: "Let any satellite that can connect talk to the agent (true/false)"
+    prompt: "Allow all satellites?"
+    password: false
+  - name: SUPERNOVA_SATELLITE_ALLOWED_NETWORKS
+    description: "Source networks allowed to connect (default: loopback and private LAN ranges; 'any' to allow all)"
+    prompt: "Allowed networks (CIDR, comma-separated)"
+    password: false
+  - name: SUPERNOVA_SATELLITE_TOKEN
+    description: "Optional shared secret satellites must send in HELO (current clients send none)"
+    prompt: "Shared token (optional)"
+    password: true
+  - name: SUPERNOVA_SATELLITE_HOME_CHANNEL
+    description: "Satellite id that cron jobs with deliver=supernova_satellite announce on"
+    prompt: "Default speaker for announcements"
+    password: false

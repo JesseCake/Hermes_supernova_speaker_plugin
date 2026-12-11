@@ -1,0 +1,33 @@
+"""Text that must never be read aloud: model reasoning in any form it can reach the speaker.
+
+Hermes already strips paired ``<think>`` blocks from streamed sentences; this is the speaker's own
+last line of defence for every path (streamed sentences, the final reply text, announcements):
+paired and unclosed reasoning tags, an orphan close tag (reasoning that started inside the prompt
+template, so only ``</think>`` reaches the output), and a ``/reasoning show`` 💭 block.
+"""
+
+from __future__ import annotations
+
+import re
+
+_NAMES = ("think", "thinking", "reasoning", "thought", "REASONING_SCRATCHPAD",
+          "思考", "反思", "推理", "推敲", "mm:think")
+_ALT = "|".join(re.escape(n) for n in _NAMES)
+_PAIRED = re.compile(rf"<({_ALT})(?:\s[^>]*)?>.*?</\1\s*>", re.DOTALL | re.IGNORECASE)
+_UNCLOSED = re.compile(rf"<(?:{_ALT})(?:\s[^>]*)?>.*\Z", re.DOTALL | re.IGNORECASE)
+_ORPHAN_CLOSE = re.compile(rf"\A.*</(?:{_ALT})\s*>", re.DOTALL | re.IGNORECASE)
+# show_reasoning styles: "💭 **Reasoning:**" then a ``` fence, "> " quote lines or "-# " subtext lines.
+_REASONING_FENCE = re.compile(r"💭[^\n]*\n\s*```.*?```", re.DOTALL)
+_REASONING_LINES = re.compile(r"💭[^\n]*(?:\n[ \t]*(?:>|-#)[^\n]*)*")
+
+
+def spoken_text(text: str) -> str:
+    """*text* with every reasoning block removed; "" when nothing speakable is left."""
+    if not text:
+        return ""
+    text = _PAIRED.sub(" ", text)
+    text = _ORPHAN_CLOSE.sub(" ", text)  # everything before a close tag with no open was reasoning
+    text = _UNCLOSED.sub(" ", text)
+    text = _REASONING_FENCE.sub(" ", text)
+    text = _REASONING_LINES.sub(" ", text)
+    return re.sub(r"[ \t]{2,}", " ", text).strip()

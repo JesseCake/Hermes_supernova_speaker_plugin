@@ -1,0 +1,353 @@
+"""Hermes platform adapter for Supernova voice satellites.
+
+Each satellite is a chat: ``chat_id`` = its HELO ``id``. Every wake starts a new conversation
+(a ``thread_id`` per wake), so each wake word is a fresh Hermes session, as it was in Supernova.
+A spoken turn reaches Hermes as a ``VOICE`` message; the reply comes back as speech through
+Hermes' auto-TTS: streamed sentence by sentence when a streaming TTS provider is configured
+(see ``tts_stream.py``), else as one file once the reply is complete.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import datetime
+import logging
+import os
+import re
+import tempfile
+import wave
+from typing import Any, Optional
+
+import numpy as np
+
+from gateway.config import Platform
+from gateway.platforms._shared import coerce_port, extra_or_secret
+from gateway.platforms.base import AudioFormat, BasePlatformAdapter, SendResult, StreamingTTSHandle
+from gateway.platforms.event import MessageEvent, MessageType
+
+from . import tools as satellite_tools
+from .audio import StreamResampler, decode_file_to_pcm, float_to_pcm
+from .protocol import SAMPLE_RATE
+from .spoken import spoken_text
+from .server import Endpoint, SatelliteServer, ServerSettings, parse_networks
+
+logger = logging.getLogger(__name__)
+
+PLATFORM_NAME = satellite_tools.PLATFORM
+DEFAULT_NETWORKS = "127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,::1/128,fc00::/7,fe80::/10"
+
+PLATFORM_HINT = (
+    "YOU ARE IN VOICE MODE on a smart speaker. Everything you write is spoken aloud by a "
+    "text-to-speech voice, and the speaker keeps listening after every reply until you call the "
+    "end_conversation tool. Reply in short, natural spoken sentences: no markdown, lists, headings, "
+    "emoji, code or URLs. Say numbers, times and units the way a person would. Keep answers brief "
+    "unless asked for detail.\n\n"
+    "After EVERY reply you MUST do exactly one of these:\n"
+    "1. Call end_conversation in the same turn if the request is fully resolved (the time, the "
+    "weather, a simple fact, a confirmation, a farewell). Most requests end this way.\n"
+    "2. Ask the user a single follow-up question if you genuinely need more from them, then call "
+    "end_conversation after that exchange.\n"
+    "If the user says 'that's all', 'that's it', 'thanks', 'goodbye' or anything that sounds like "
+    "the end, give a brief goodbye and call end_conversation. Never say goodbye, or that you'll "
+    "hang up, without actually calling end_conversation: words alone leave the speaker open. Never "
+    "end a turn without either calling end_conversation or asking a question. When in doubt, call "
+    "end_conversation.")
+
+_MD = re.compile(r"[*_`#>~]|\[([^\]]*)\]\([^)]*\)")
+
+
+def _plain(text: str) -> str:
+    # Reasoning first: the markdown pass would break the tags it is recognised by.
+    return _MD.sub(lambda m: m.group(1) or "", spoken_text(text or "")).strip()
+
+
+def _float(extra, key, env, default):
+    try:
+        return float(extra_or_secret(extra, key, env, default))
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def settings_from_config(config) -> tuple[ServerSettings, float]:
+    extra = getattr(config, "extra", None) or {}
+    networks = extra_or_secret(extra, "allowed_networks", "SUPERNOVA_SATELLITE_ALLOWED_NETWORKS",
+                               DEFAULT_NETWORKS)
+    if isinstance(networks, str):
+        networks = [n for n in networks.split(",") if n.strip()]
+    if any(str(n).strip() in ("*", "any", "0.0.0.0/0") for n in networks):
+        networks = []
+    settings = ServerSettings(
+        host=str(extra_or_secret(extra, "host", "SUPERNOVA_SATELLITE_HOST", "0.0.0.0")),
+        port=coerce_port(extra_or_secret(extra, "port", "SUPERNOVA_SATELLITE_PORT", 10400), 10400),
+        greeting=str(extra_or_secret(extra, "greeting", "SUPERNOVA_SATELLITE_GREETING", "I'm here")),
+        vad_threshold=_float(extra, "vad_threshold", "SUPERNOVA_SATELLITE_VAD_THRESHOLD", 0.5),
+        silence_s=_float(extra, "silence_s", "SUPERNOVA_SATELLITE_SILENCE_S", 0.7),
+        max_utterance_s=_float(extra, "max_utterance_s", "SUPERNOVA_SATELLITE_MAX_UTTERANCE_S", 30.0),
+        idle_timeout_s=_float(extra, "idle_timeout_s", "SUPERNOVA_SATELLITE_IDLE_TIMEOUT_S", 30.0),
+        slow_notice_s=_float(extra, "slow_notice_s", "SUPERNOVA_SATELLITE_SLOW_NOTICE_S", 6.0),
+        slow_notice=str(extra_or_secret(extra, "slow_notice", "SUPERNOVA_SATELLITE_SLOW_NOTICE", "Just a moment.")),
+        keepalive_s=_float(extra, "keepalive_s", "SUPERNOVA_SATELLITE_KEEPALIVE_S", 40.0),
+        keepalive_notice=str(extra_or_secret(extra, "keepalive_notice", "SUPERNOVA_SATELLITE_KEEPALIVE_NOTICE",
+                                             "Still working on it.")),
+        close_phrase=str(extra_or_secret(extra, "close_phrase", "SUPERNOVA_SATELLITE_CLOSE_PHRASE",
+                                         "finish conversation")).lower().strip(),
+        allowed_networks=parse_networks(networks),
+        shared_token=str(extra_or_secret(extra, "token", "SUPERNOVA_SATELLITE_TOKEN", "")),
+        vad_engine=str(extra_or_secret(extra, "vad_engine", "SUPERNOVA_SATELLITE_VAD_ENGINE", "silero")),
+        vad_model_path=str(extra_or_secret(extra, "vad_model_path", "SUPERNOVA_SATELLITE_VAD_MODEL", "")),
+    )
+    turn_timeout = _float(extra, "turn_timeout_s", "SUPERNOVA_SATELLITE_TURN_TIMEOUT_S", 180.0)
+    return settings, turn_timeout
+
+
+class _SatelliteStream(StreamingTTSHandle):
+    def __init__(self, chat_id: str, audio_format: AudioFormat, turn_token: Optional[str]):
+        super().__init__(chat_id=chat_id, audio_format=audio_format)
+        self.turn_token = turn_token
+        self.resampler = StreamResampler(audio_format.sample_rate, SAMPLE_RATE,
+                                         audio_format.channels, audio_format.sample_width)
+
+
+class SupernovaSatelliteAdapter(BasePlatformAdapter):
+    """Runs the satellite TCP server inside the Hermes gateway."""
+
+    def __init__(self, config, **kwargs):
+        super().__init__(config=config, platform=Platform(PLATFORM_NAME))
+        self.settings, self.turn_timeout_s = settings_from_config(config)
+        self.server = SatelliteServer(self, self.settings)
+        self._session_keys: dict[str, str] = {}  # endpoint_id -> Hermes session key of its live turn
+        self._watchdogs: dict[str, asyncio.Task] = {}
+        self._phrase_cache: dict[str, bytes] = {}
+        satellite_tools.ADAPTERS.add(self)
+
+    @property
+    def name(self) -> str:
+        return "Supernova satellites"
+
+    # ── lifecycle ────────────────────────────────────────────────────────────
+
+    async def connect(self, *, is_reconnect: bool = False) -> bool:
+        if not self._acquire_platform_lock(PLATFORM_NAME, f"{self.settings.host}:{self.settings.port}",
+                                           f"satellite port {self.settings.port}"):
+            return False
+        try:
+            await self.server.start()
+        except OSError as exc:
+            logger.error("Supernova satellites: cannot listen on %s:%s: %s",
+                         self.settings.host, self.settings.port, exc)
+            with contextlib.suppress(Exception):
+                self._release_platform_lock()
+            self._set_fatal_error("bind_failed", str(exc), retryable=True)
+            return False
+        self._mark_connected()
+        self._wire_plugin_handlers(None)
+        self._warm_greeting()
+        return True
+
+    async def disconnect(self) -> None:
+        self._mark_disconnected()
+        for task in self._watchdogs.values():
+            task.cancel()
+        self._watchdogs.clear()
+        await self.server.stop()
+        with contextlib.suppress(Exception):
+            self._release_platform_lock()
+
+    def _fixed_phrases(self) -> set[str]:
+        s = self.settings
+        return {p for p in (s.greeting, s.slow_notice, s.keepalive_notice) if p}
+
+    def _warm_greeting(self) -> None:
+        async def _warm():
+            for phrase in self._fixed_phrases():
+                with contextlib.suppress(Exception):
+                    await self._synthesize_cached(phrase)
+        asyncio.get_running_loop().create_task(_warm())
+
+    # ── speech in / out (SatelliteHooks) ─────────────────────────────────────
+
+    async def _synthesize_cached(self, text: str) -> bytes:
+        if text not in self._phrase_cache:
+            from .tts_stream import synthesize_to_pcm
+            self._phrase_cache[text] = await asyncio.to_thread(synthesize_to_pcm, _plain(text))
+        return self._phrase_cache[text]
+
+    async def synthesize(self, text: str) -> bytes:
+        if text in self._fixed_phrases():
+            return await self._synthesize_cached(text)
+        from .tts_stream import synthesize_to_pcm
+        return await asyncio.to_thread(synthesize_to_pcm, _plain(text))
+
+    async def transcribe(self, audio: np.ndarray) -> str:
+        from speech.transcription.transcriber import transcribe_audio
+
+        fd, path = tempfile.mkstemp(prefix="satellite-utt-", suffix=".wav")
+        os.close(fd)
+        try:
+            with wave.open(path, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(SAMPLE_RATE)
+                wf.writeframes(float_to_pcm(audio))
+            result = await asyncio.to_thread(transcribe_audio, path, None, "gateway")
+        finally:
+            with contextlib.suppress(OSError):
+                os.unlink(path)
+        if not result.get("success"):
+            logger.warning("Supernova satellites: transcription failed: %s", result.get("error"))
+            return ""
+        return str(result.get("transcript") or "")
+
+    async def on_utterance(self, ep: Endpoint, text: str, turn_token: str) -> None:
+        source = self.build_source(chat_id=ep.endpoint_id, chat_name=ep.name, chat_type="dm",
+                                   user_id=ep.endpoint_id, user_name=ep.name, thread_id=ep.thread_id)
+        channel_prompt = None
+        if ep.announcement:
+            channel_prompt = (f"This conversation started with you announcing on the speaker: "
+                              f"\"{ep.announcement}\". The user is now replying to it.")
+        event = MessageEvent(text=text, message_type=MessageType.VOICE, source=source,
+                             message_id=turn_token, timestamp=datetime.datetime.now(),
+                             channel_prompt=channel_prompt)
+        from gateway.platforms.helpers import sender_may_see_activity
+        if not sender_may_see_activity(self, event):
+            # The gateway would drop it without finishing the turn; tell the person instead of hanging.
+            logger.warning("Supernova satellites: %s is not an allowed user (set "
+                           "SUPERNOVA_SATELLITE_ALLOWED_USERS or SUPERNOVA_SATELLITE_ALLOW_ALL_USERS)",
+                           ep.endpoint_id)
+            await self.server.speak(ep, "This speaker isn't allowed to talk to me yet.")
+            ep.end_requested = True
+            await self.server.turn_finished(ep, turn_token)
+            return
+        self._session_keys[ep.endpoint_id] = self._event_session_key(event)
+        self._arm_watchdog(ep, turn_token)
+        await self.handle_message(event)
+
+    async def on_interrupt(self, ep: Endpoint) -> None:
+        with contextlib.suppress(Exception):
+            from speech.synthesis.streaming import mark_speech_interrupted
+            mark_speech_interrupted()  # the next turn tells the model it was cut off
+        session_key = self._session_keys.get(ep.endpoint_id)
+        if session_key:
+            await self.interrupt_session_activity(session_key, ep.endpoint_id)
+
+    async def on_registry_change(self, ep: Endpoint, online: bool) -> None:
+        if not online:
+            self._session_keys.pop(ep.endpoint_id, None)
+
+    def _arm_watchdog(self, ep: Endpoint, turn_token: str) -> None:
+        """Never leave a speaker stuck in THINKING if a turn ends without the completion hook."""
+        old = self._watchdogs.pop(ep.endpoint_id, None)
+        if old is not None:
+            old.cancel()
+
+        async def _watch():
+            await asyncio.sleep(self.turn_timeout_s)
+            if ep.turn_token == turn_token:
+                logger.warning("Supernova satellites: turn on %s timed out", ep.endpoint_id)
+                self.server.drop_queued_speech(ep)
+                await self.server.speak(ep, "Sorry, that took too long.", is_reply=False)
+                ep.turn_interrupted = True  # whatever the agent says later is dropped
+                await self.on_interrupt(ep)
+                await self.server.turn_finished(ep, turn_token)
+
+        self._watchdogs[ep.endpoint_id] = asyncio.get_running_loop().create_task(_watch())
+
+    def request_end(self, chat_id: str) -> bool:
+        """``end_conversation`` tool: hang up once the current reply has been spoken."""
+        ep = self.server.get(chat_id)
+        if ep is None or not ep.session_active:
+            return False
+        ep.end_requested = True
+        return True
+
+    # ── turn completion ─────────────────────────────────────────────────────
+
+    async def on_processing_complete(self, event: MessageEvent, outcome) -> None:
+        ep = self.server.find_by_thread(event.source.chat_id, event.source.thread_id)
+        if ep is None:
+            return
+        watchdog = self._watchdogs.pop(ep.endpoint_id, None)
+        if watchdog is not None:
+            watchdog.cancel()
+        await self.server.turn_finished(ep, event.message_id)
+
+    # ── outbound ────────────────────────────────────────────────────────────
+
+    def _should_auto_tts_for_chat(self, chat_id: str) -> bool:
+        return True  # a speaker has no screen: every reply is spoken
+
+    async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None,
+                   metadata: Optional[dict[str, Any]] = None) -> SendResult:
+        ep = self.server.get(chat_id)
+        if ep is None:
+            return SendResult(success=False, error=f"Speaker {chat_id!r} is not connected")
+        thread_id = (metadata or {}).get("thread_id")
+        if thread_id:
+            # Text belonging to a conversation: the reply itself (spoken by auto-TTS; kept as a
+            # fallback in case no audio is produced), or late text for a conversation that ended.
+            current = self.server.find_by_thread(chat_id, thread_id)
+            if current is not None:
+                self.server.note_reply_text(current, _plain(content))
+            return SendResult(success=True, message_id=thread_id)
+        # No conversation: a notification (cron job, send_message). Announce it on the speaker.
+        text = _plain(content)
+        if not text:
+            return SendResult(success=True)
+        self.server.announce(chat_id, text)
+        return SendResult(success=True, message_id=f"announce-{datetime.datetime.now().timestamp()}")
+
+    async def send_typing(self, chat_id: str, metadata=None) -> None:
+        """THNK is sent once when the user stops talking; repeating it would re-beep the Pi client."""
+
+    async def get_chat_info(self, chat_id: str) -> dict[str, Any]:
+        ep = self.server.get(chat_id)
+        return {"name": ep.name if ep else chat_id, "type": "dm", "chat_id": chat_id}
+
+    async def play_tts(self, chat_id: str, audio_path: str, **kwargs) -> SendResult:
+        ep = self.server.get(chat_id)
+        if ep is None:
+            return SendResult(success=False, error="Speaker not connected")
+        try:
+            pcm = await asyncio.to_thread(decode_file_to_pcm, audio_path)
+        except Exception as exc:
+            return SendResult(success=False, error=str(exc))
+        if ep.session_active:
+            self.server.queue_speech(ep, pcm)
+        return SendResult(success=True)
+
+    async def send_voice(self, chat_id: str, audio_path: str, caption: Optional[str] = None, **kwargs) -> SendResult:
+        return await self.play_tts(chat_id, audio_path)
+
+    # ── streaming TTS (sentence-by-sentence speech while the reply generates) ──
+
+    def supports_streaming_tts(self, chat_id: str, audio_format: AudioFormat) -> bool:
+        return self.server.get(chat_id) is not None
+
+    async def begin_streaming_tts(self, chat_id: str, audio_format: AudioFormat,
+                                  metadata: Optional[dict[str, Any]] = None) -> Optional[StreamingTTSHandle]:
+        ep = self.server.get(chat_id)
+        if ep is None or not ep.session_active:
+            return None
+        return _SatelliteStream(chat_id, audio_format, ep.turn_token)
+
+    async def write_streaming_tts(self, handle: StreamingTTSHandle, chunk: bytes) -> None:
+        if handle.aborted:
+            return
+        ep = self.server.get(handle.chat_id)
+        if ep is None or not ep.session_active or ep.turn_token != getattr(handle, "turn_token", None):
+            handle.aborted = True  # barge-in, hang-up or a new turn: drop the rest of this reply
+            return
+        pcm = handle.resampler.feed(chunk)
+        if pcm:
+            self.server.queue_speech(ep, pcm)
+            handle.audible = True
+
+    async def finish_streaming_tts(self, handle: StreamingTTSHandle, *, interrupted: bool = False) -> None:
+        if interrupted:
+            ep = self.server.get(handle.chat_id)
+            if ep is not None:
+                self.server.drop_queued_speech(ep)
+
+    async def abort_streaming_tts(self, handle: StreamingTTSHandle, error: Optional[str] = None) -> None:
+        handle.aborted = True
