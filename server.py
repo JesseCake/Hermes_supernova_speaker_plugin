@@ -95,6 +95,8 @@ class Endpoint:
     listening: bool = False  # audio gate: open between MIC1 and the end of an utterance
     turn_token: Optional[str] = None
     turn_audio: bool = False  # any speech was queued for the current turn
+    turn_cues: set = field(default_factory=set)  # tool cues already said this turn
+    last_filler_at: float = 0.0  # monotonic time of the last cue/notice, so they don't pile up
     turn_interrupted: bool = False  # barge-in during the current turn: drop the rest of its speech
     turn_texts: list = field(default_factory=list)  # reply text seen without audio (fallback)
     end_requested: bool = False
@@ -292,6 +294,7 @@ class SatelliteServer:
             return
         token = uuid.uuid4().hex
         ep.turn_token, ep.turn_audio, ep.turn_texts, ep.turn_interrupted = token, False, [], False
+        ep.turn_cues = set()
         if self.settings.slow_notice_s > 0:
             self._spawn(ep, self._slow_notices(ep, token))
         try:
@@ -306,11 +309,26 @@ class SatelliteServer:
         await asyncio.sleep(self.settings.slow_notice_s)
         text = self.settings.slow_notice
         while ep.turn_token == token and not ep.turn_audio and not ep.turn_interrupted:
+            # A tool cue just now already told the user we're busy: wait out the gap again.
+            quiet_for = time.monotonic() - ep.last_filler_at
+            if quiet_for < self.settings.slow_notice_s:
+                await asyncio.sleep(self.settings.slow_notice_s - quiet_for)
+                continue
+            ep.last_filler_at = time.monotonic()
             await self.speak(ep, text, is_reply=False)
             if self.settings.keepalive_s <= 0:
                 return
             await asyncio.sleep(self.settings.keepalive_s)
             text = self.settings.keepalive_notice
+
+    async def say_cue(self, ep: Endpoint, text: str, token: Optional[str]) -> None:
+        """A short "busy" cue for a running tool; skipped once the reply has started or the turn
+        has moved on (it must never talk over the answer)."""
+        if ep.turn_token != token or ep.turn_audio or ep.turn_interrupted:
+            return
+        ep.last_filler_at = time.monotonic()
+        logger.info("satellite %s: tool cue %r", ep.endpoint_id, text)
+        await self.speak(ep, text, is_reply=False)
 
     async def turn_finished(self, ep: Endpoint, turn_token: Optional[str]) -> None:
         """The agent is done with a turn: speak any reply text that got no audio, then reopen

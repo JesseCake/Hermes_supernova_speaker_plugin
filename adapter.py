@@ -120,6 +120,9 @@ class SupernovaSatelliteAdapter(BasePlatformAdapter):
         super().__init__(config=config, platform=Platform(PLATFORM_NAME))
         self.settings, self.turn_timeout_s = settings_from_config(config)
         self.server = SatelliteServer(self, self.settings)
+        from .cues import build_cues
+        self._cues = build_cues(getattr(config, "extra", None) or {})
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._session_keys: dict[str, str] = {}  # endpoint_id -> Hermes session key of its live turn
         self._watchdogs: dict[str, asyncio.Task] = {}
         self._phrase_cache: dict[str, bytes] = {}
@@ -144,6 +147,7 @@ class SupernovaSatelliteAdapter(BasePlatformAdapter):
                 self._release_platform_lock()
             self._set_fatal_error("bind_failed", str(exc), retryable=True)
             return False
+        self._loop = asyncio.get_running_loop()
         self._mark_connected()
         self._wire_plugin_handlers(None)
         self._warm_greeting()
@@ -160,7 +164,7 @@ class SupernovaSatelliteAdapter(BasePlatformAdapter):
 
     def _fixed_phrases(self) -> set[str]:
         s = self.settings
-        return {p for p in (s.greeting, s.slow_notice, s.keepalive_notice) if p}
+        return {p for p in (s.greeting, s.slow_notice, s.keepalive_notice) if p} | self._fixed_phrases_extra()
 
     def _warm_greeting(self) -> None:
         async def _warm():
@@ -264,6 +268,26 @@ class SupernovaSatelliteAdapter(BasePlatformAdapter):
             return False
         ep.end_requested = True
         return True
+
+    def tool_cue(self, chat_id: str, tool_name: str) -> bool:
+        """``on_tool_start`` (any thread): say this tool's short cue once per turn. True if this
+        adapter owns the satellite."""
+        ep = self.server.get(chat_id)
+        if ep is None or self._loop is None:
+            return False
+        if not self._cues or ep.turn_token is None:
+            return True
+        from .cues import cue_for
+        phrase = cue_for(self._cues, tool_name).strip()
+        if not phrase or phrase in ep.turn_cues:
+            return True
+        ep.turn_cues.add(phrase)
+        token = ep.turn_token
+        asyncio.run_coroutine_threadsafe(self.server.say_cue(ep, phrase, token), self._loop)
+        return True
+
+    def _fixed_phrases_extra(self) -> set[str]:
+        return {p for p in (self._cues or {}).values() if p}
 
     def cancel_end(self, chat_id: str) -> bool:
         """Undo ``request_end`` for the current turn (the reply ended with a question)."""

@@ -30,94 +30,163 @@ relay sessions.
 ## Install
 
 Hermes runs on the Jetson, in its own agent (profile) for voice so it gets its own model slot,
-history and memory, separate from day-to-day work.
+history and memory, separate from day-to-day work. `voice` below is the command alias Hermes
+creates for that profile (same as `hermes -p voice`); its home is `~/.hermes/profiles/voice`.
 
 ```bash
 hermes profile create voice
 git clone https://github.com/JesseCake/hermes-supernova-satellite ~/src/hermes-supernova-satellite
+mkdir -p ~/.hermes/profiles/voice/plugins
 ln -s ~/src/hermes-supernova-satellite/supernova_satellite ~/.hermes/profiles/voice/plugins/supernova_satellite
-voice plugins enable supernova-satellite     # installs numpy + onnxruntime into Hermes' environment
+voice plugins enable supernova-satellite      # installs numpy + onnxruntime into Hermes' environment
+voice satellite setup                          # asks for voice, speakers, slots, ...
+hermes gateway migrate                         # one gateway serves both agents (see below)
 ```
 
-(`voice` is the command alias Hermes creates for the profile, same as `hermes -p voice`; its home is `~/.hermes/profiles/voice`.)
+Use an absolute path (or `~`) for the symlink target: a relative one is resolved from inside
+`plugins/` and ends up broken. The folder to link is the inner `supernova_satellite/`, the one
+holding `plugin.yaml`.
 
-Hermes runs gateways from its own managed Python environment, so the plugin's dependencies come
-from `supernova_satellite/pyproject.toml` and are installed by `plugins enable`. Installing
-numpy into some other venv is not enough.
+The only thing left to configure by hand is the model (`voice model`, or `model:` in the
+profile's config.yaml), pointed at the llama-server slot you keep for voice.
 
-## Configure the voice agent
+### `voice satellite setup`
 
-`~/.hermes/profiles/voice/config.yaml` (relevant parts):
+Run it with no options and it asks for each choice, with a default you accept by pressing Enter:
+
+```
+Piper voice for the speakers:
+  1) /home/you/.hermes/profiles/voice/piper-voices/myvoice.onnx
+  2) keep current
+  or type a path to an .onnx file
+Choice [1]:
+Which speakers may talk to it? Enter = every speaker on the LAN, or list ids (e.g. kitchen,lounge):
+Turn thinking off for fast replies? (Y/n):
+Whisper model for speech-to-text [base.en]:
+Listen port [10400]:
+llama-server slot for voice at http://jetson.lan:8080/v1 (n = don't pin) [1]:
+Slot for your main agent, so it never uses the voice slot (n = leave it) [0]:
+Write these settings? (Y/n):
+```
+
+Voices are listed from the profile's `piper-voices/` (and `voices/`), the main Hermes home's, and
+Piper's download cache. Anything given as an option is not asked; `-y` asks nothing at all:
+
+| Option | Default | What it does |
+|---|---|---|
+| `--voice PATH` | keep current TTS | Piper voice: your `.onnx` with its `.onnx.json` beside it, or a stock voice name |
+| `--allow kitchen,lounge` | every satellite on the LAN | Only these satellite ids may talk |
+| `--port N` | 10400 | Listen port |
+| `--whisper-model` | `base.en` | faster-whisper model for speech-to-text |
+| `--keep-thinking` | thinking off | Leave `agent.reasoning_effort` alone |
+| `--slot N` | 1 | llama-server slot for the voice agent (`id_slot` on every request) |
+| `--main-slot N` | 0 | llama-server slot for the main agent, written to `~/.hermes/config.yaml` |
+| `--no-slot` | | Don't pin slots |
+| `--no-cuda` | CUDA on | Run Piper on the CPU |
+| `-y` | | Ask nothing |
+
+Slots are pinned with a `providers:` entry matching each agent's `model.base_url`; an entry you
+already wrote for that URL is updated rather than duplicated.
+
+`voice satellite disable` turns the listener off again. Piper itself is installed once with
+`voice tools` → Voice & TTS → Piper.
+
+What it writes (you can also write this by hand):
 
 ```yaml
-model:
-  provider: custom
-  base_url: http://127.0.0.1:8080/v1   # llama-server; see "Keeping it snappy"
-  default: your-model
+platforms:
+  supernova_satellite:
+    enabled: true
 agent:
   reasoning_effort: none                # thinking off for fast first words
-
-plugins:
-  enabled: [supernova-satellite]
-
 stt:
   provider: local                       # faster-whisper on the Jetson
   local:
     model: base.en
-
 tts:
   provider: piper
   piper:
-    voice: en_GB-alba-medium            # or a path to your Supernova .onnx voice
+    voice: /home/you/voices/myvoice.onnx
     use_cuda: true
   streaming:
     provider: satellite_sentences       # speak each sentence as soon as it is generated
-
 tools:
   tool_search:
     enabled: "off"                      # expose end_conversation directly; one less round trip
-
-gateway:
-  platforms:
-    supernova_satellite:
-      enabled: true
-      extra:
-        port: 10400
-        # everything below is optional; these are the defaults
-        greeting: "I'm here"
-        silence_s: 0.7
-        vad_threshold: 0.5
-        idle_timeout_s: 30
-        slow_notice_s: 6
-        keepalive_s: 40
-        turn_timeout_s: 180
-        close_phrase: "finish conversation"
-        allowed_networks: "127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,::1/128,fc00::/7,fe80::/10"
-        # vad_model_path: ~/.cache/whisper-live/silero_vad.onnx   (reused automatically if present)
+privacy:
+  redact_pii: true                      # keeps the per-wake thread id out of the system prompt
+auxiliary:
+  title_generation:
+    model_upgrade_enabled: false        # no separate title request to evict the voice slot
+providers:
+  llama-server-slot:                    # only with a slot chosen
+    base_url: http://jetson.lan:8080/v1 # same as model.base_url
+    extra_body: {id_slot: 1, cache_prompt: true}
 ```
 
-`~/.hermes/profiles/voice/.env`:
+and in `.env`: `SUPERNOVA_SATELLITE_ALLOW_ALL_USERS=true` (or `SUPERNOVA_SATELLITE_ALLOWED_USERS=...`).
 
-```bash
-# Which satellites may talk to the agent (their HELO ids), or allow every satellite on the LAN:
-SUPERNOVA_SATELLITE_ALLOWED_USERS=kitchen,lounge
-# SUPERNOVA_SATELLITE_ALLOW_ALL_USERS=true
+### Optional tuning
 
-# Default speaker for cron jobs with deliver=supernova_satellite
-SUPERNOVA_SATELLITE_HOME_CHANNEL=kitchen
+Every listener setting has a default; override any of them under
+`platforms.supernova_satellite.extra` or with an env var `SUPERNOVA_SATELLITE_<KEY>`:
+
+```yaml
+platforms:
+  supernova_satellite:
+    enabled: true
+    extra:
+      greeting: "I'm here"
+      silence_s: 0.7
+      vad_threshold: 0.5
+      idle_timeout_s: 30
+      slow_notice_s: 6
+      keepalive_s: 40
+      turn_timeout_s: 180
+      close_phrase: "finish conversation"
+      allowed_networks: "127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,::1/128,fc00::/7,fe80::/10"
+      # vad_model_path: ~/.cache/whisper-live/silero_vad.onnx   (reused automatically if present)
 ```
 
-Every `extra` key also has an env form: `SUPERNOVA_SATELLITE_<KEY>` (e.g. `SUPERNOVA_SATELLITE_PORT`).
+### Tool cues
 
-Then run the voice agent's gateway: `voice gateway install && voice gateway start` (or
-`voice gateway run` in the foreground). Because this plugin binds its own TCP port, the voice agent
-runs its own gateway rather than being folded into a multiplexed one; set
-`gateway.multiplex_profiles: false` in the default agent's config to silence the warning about it.
+While a tool runs, the speaker says a short cue instead of going quiet: "Searching." for web
+search, "Reading that page.", "Checking my notes." for memory and session search, "Working on it."
+for terminal, code and files, "Setting that up." for cron, and so on. Each cue is said at most once
+per turn, never over the answer, and it holds back the "Just a moment." notice. Change or silence
+them per tool or toolset, or turn them off:
+
+```yaml
+platforms:
+  supernova_satellite:
+    extra:
+      tool_cues:
+        web: "Let me look that up."
+        memory: ""            # silent
+      # tool_cues: false      # no cues at all
+```
+
+`SUPERNOVA_SATELLITE_HOME_CHANNEL=kitchen` in `.env` picks the default speaker for cron jobs
+with `deliver=supernova_satellite`.
+
+One gateway serves every agent on the machine. If your main agent already runs a gateway, fold the
+voice agent into it with `hermes gateway migrate` (run `--dry-run` first); the satellite listener
+still binds its own port, and voice turns use the voice agent's model, settings and session
+history. Tested with two profiles under one multiplexed gateway. One caveat there: settings that
+Hermes reads straight from the process environment (e.g. `HERMES_LOCAL_STT_COMMAND`) come from the
+default agent's `.env`, not the voice agent's; faster-whisper (`stt.provider: local`) needs none.
 
 ### Keeping it snappy
 
 - **Context:** Hermes refuses models served with less than 64K context, so start llama-server with
   `-c 65536` or more.
+- **Pin the slot:** add a `providers:` entry with the same `base_url` as `model:` and
+  `extra_body: {id_slot: 1, cache_prompt: true}` to the voice agent (and `id_slot: 0` to the main
+  agent). With `--parallel 2`, `-c` is split between slots, so each needs 64K or more.
+- **Byte-stable prompt:** hybrid models (e.g. Qwen 3.5+/4 A3B) can't partially reuse a cache, so any
+  change early in the prompt reprocesses all of it. `satellite setup` turns on `privacy.redact_pii`
+  (drops the per-wake thread id from the system prompt) and turns off model-written chat titles
+  (a separate small request that would evict the slot).
 - **KV cache:** give voice its own slot so a long work session never evicts the voice prompt.
   Either run llama-server with `--parallel 2` (requests land on the slot whose cached prompt matches
   best), or run a second llama-server on another port for the voice agent.
@@ -162,3 +231,7 @@ python scripts/fake_satellite.py --host jetson.lan --id test --idle      # wait 
 | `supernova_satellite/adapter.py` | The Hermes `BasePlatformAdapter` |
 | `supernova_satellite/tts_stream.py` | `satellite_sentences`: sentence-at-a-time speech for non-streaming TTS providers |
 | `supernova_satellite/tools.py` | `end_conversation` |
+| `supernova_satellite/cues.py` | short spoken cues while tools run |
+| `supernova_satellite/guard.py` | forces the turn after a hang-up to be silent; no hang-up after a question |
+| `supernova_satellite/spoken.py` | strips model reasoning from anything spoken |
+| `supernova_satellite/cli.py` | `hermes satellite setup` / `disable` |

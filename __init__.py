@@ -65,6 +65,11 @@ def register(ctx) -> None:
     except Exception:
         logger.warning("Supernova satellites: failed to register end_conversation", exc_info=True)
     try:
+        from .cues import on_tool_start
+        ctx.register_hook("on_tool_start", on_tool_start)
+    except Exception:
+        logger.warning("Supernova satellites: failed to register tool cues", exc_info=True)
+    try:
         from .guard import silence_after_hangup
         ctx.register_middleware("llm_request", silence_after_hangup)
     except Exception:
