@@ -46,13 +46,17 @@ PLATFORM_HINT = (
     "After EVERY reply you MUST do exactly one of these:\n"
     "1. Call end_conversation in the same turn if the request is fully resolved (the time, the "
     "weather, a simple fact, a confirmation, a farewell). Most requests end this way.\n"
-    "2. Ask the user a single follow-up question if you genuinely need more from them, then call "
-    "end_conversation after that exchange.\n"
+    "2. Ask the user a single follow-up question if you genuinely need more from them, and do NOT "
+    "call end_conversation in that turn: they need the speaker open to answer. A reply that ends "
+    "with a question never hangs up. Don't tack on optional offers like 'want more details?' "
+    "to a resolved request; just answer and hang up.\n"
     "If the user says 'that's all', 'that's it', 'thanks', 'goodbye' or anything that sounds like "
     "the end, give a brief goodbye and call end_conversation. Never say goodbye, or that you'll "
     "hang up, without actually calling end_conversation: words alone leave the speaker open. Never "
     "end a turn without either calling end_conversation or asking a question. When in doubt, call "
-    "end_conversation.")
+    "end_conversation.\n"
+    "Write your spoken reply BEFORE calling end_conversation. After it returns, answer with exactly "
+    "NO_REPLY so nothing is said twice.")
 
 _MD = re.compile(r"[*_`#>~]|\[([^\]]*)\]\([^)]*\)")
 
@@ -259,6 +263,14 @@ class SupernovaSatelliteAdapter(BasePlatformAdapter):
         if ep is None or not ep.session_active:
             return False
         ep.end_requested = True
+        return True
+
+    def cancel_end(self, chat_id: str) -> bool:
+        """Undo ``request_end`` for the current turn (the reply ended with a question)."""
+        ep = self.server.get(chat_id)
+        if ep is None or not ep.end_requested:
+            return False
+        ep.end_requested = False
         return True
 
     # ── turn completion ─────────────────────────────────────────────────────

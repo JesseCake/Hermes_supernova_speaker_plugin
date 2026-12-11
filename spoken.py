@@ -21,6 +21,11 @@ _REASONING_FENCE = re.compile(r"💭[^\n]*\n\s*```.*?```", re.DOTALL)
 _REASONING_LINES = re.compile(r"💭[^\n]*(?:\n[ \t]*(?:>|-#)[^\n]*)*")
 
 
+# Hermes' intentional-silence markers (gateway/response_filters.py): never read aloud, whether alone
+# or trailing a reply on their own line.
+_SILENCE = re.compile(r"(?:^|\n)\W*(?:\[SILENT\]|SILENT|NO[_ ]REPLY)\W*\Z", re.IGNORECASE)
+
+
 def spoken_text(text: str) -> str:
     """*text* with every reasoning block removed; "" when nothing speakable is left."""
     if not text:
@@ -30,4 +35,5 @@ def spoken_text(text: str) -> str:
     text = _UNCLOSED.sub(" ", text)
     text = _REASONING_FENCE.sub(" ", text)
     text = _REASONING_LINES.sub(" ", text)
+    text = _SILENCE.sub("", text.strip())
     return re.sub(r"[ \t]{2,}", " ", text).strip()

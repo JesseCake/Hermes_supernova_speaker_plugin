@@ -65,6 +65,11 @@ def register(ctx) -> None:
     except Exception:
         logger.warning("Supernova satellites: failed to register end_conversation", exc_info=True)
     try:
+        from .guard import silence_after_hangup
+        ctx.register_middleware("llm_request", silence_after_hangup)
+    except Exception:
+        logger.warning("Supernova satellites: failed to register the hang-up guard", exc_info=True)
+    try:
         from .tts_stream import SentencePCMProvider
         ctx.register_tts_provider(SentencePCMProvider())
     except Exception:

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import sys
 from pathlib import Path
 
 PLATFORM_KEY = "platforms.supernova_satellite"
@@ -16,18 +17,27 @@ PLATFORM_KEY = "platforms.supernova_satellite"
 
 def register_cli(parser: argparse.ArgumentParser) -> None:
     subs = parser.add_subparsers(dest="satellite_command", required=False)
-    p = subs.add_parser("setup", help="Configure this profile as the voice agent for the speakers")
+    p = subs.add_parser("setup", help="Configure this profile as the voice agent for the speakers",
+                        description="Asks for each choice with a default (Enter accepts it). Any option "
+                                    "given on the command line is not asked; -y asks nothing.")
     p.add_argument("--voice", default=None,
                    help="Piper voice: a path to your .onnx (its .onnx.json beside it) or a voice name. "
                         "Omit to keep the current TTS settings.")
     p.add_argument("--allow", default=None, metavar="IDS",
                    help="Only these satellite ids (comma separated). Default: every satellite on the LAN.")
     p.add_argument("--port", type=int, default=None, help="Listen port (default 10400)")
-    p.add_argument("--whisper-model", default="base.en",
+    p.add_argument("--whisper-model", default=None,
                    help="faster-whisper model for speech-to-text (default base.en)")
-    p.add_argument("--keep-thinking", action="store_true",
+    p.add_argument("--keep-thinking", action="store_true", default=None,
                    help="Leave the model's reasoning setting alone (default: turn thinking off)")
     p.add_argument("--no-cuda", action="store_true", help="Run Piper on the CPU")
+    p.add_argument("--slot", type=int, default=None,
+                   help="llama-server slot for this agent (sends id_slot; default 1)")
+    p.add_argument("--main-slot", type=int, default=None,
+                   help="llama-server slot for the main (default) agent, so it never uses the voice "
+                        "slot (default 0)")
+    p.add_argument("--no-slot", action="store_true", help="Don't pin llama-server slots")
+    p.add_argument("-y", "--yes", action="store_true", help="Ask nothing; use flags and defaults")
     subs.add_parser("disable", help="Stop this profile listening for satellites")
     parser.set_defaults(func=dispatch)
 
@@ -76,27 +86,177 @@ def _resolve_voice(voice: str) -> str | None:
     return str(path)
 
 
+def _ask(question: str, default: str = "") -> str:
+    shown = f" [{default}]" if default else ""
+    try:
+        answer = input(f"{question}{shown}: ").strip()
+    except EOFError:
+        answer = ""
+    return answer or default
+
+
+def _yes(question: str, default: bool = True) -> bool:
+    answer = _ask(question + (" (Y/n)" if default else " (y/N)"), "").lower()
+    return default if not answer else answer.startswith("y")
+
+
+def _read_yaml(path: Path) -> dict:
+    """A profile's raw config.yaml through Hermes's own config backend ({} if absent/unreadable)."""
+    try:
+        from hermes_cli.config_backend import read_config_doc_readonly
+
+        data = read_config_doc_readonly(path)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _base_url(cfg: dict) -> str:
+    model = cfg.get("model")
+    return str(model.get("base_url") or "").strip() if isinstance(model, dict) else ""
+
+
+def _norm_url(url: str) -> str:
+    return (url or "").strip().rstrip("/").lower()
+
+
+def _find_voices(home: Path) -> list[str]:
+    """.onnx voices in the places people keep them: this profile, the default home, Piper's cache."""
+    from hermes_constants import get_default_hermes_root
+
+    roots = {home, get_default_hermes_root()}
+    dirs = [r / sub for r in roots for sub in ("piper-voices", "voices", "cache/piper-voices")]
+    found = sorted({str(p.resolve()) for d in dirs if d.is_dir() for p in d.glob("*.onnx")})
+    return found
+
+
+def _choose_voice(home: Path, current: str) -> str | None:
+    voices = _find_voices(home)
+    print("\nPiper voice for the speakers:")
+    options = list(voices)
+    for i, v in enumerate(options, 1):
+        print(f"  {i}) {v}")
+    keep = len(options) + 1
+    print(f"  {keep}) keep current{f' ({current})' if current else ''}")
+    print("  or type a path to an .onnx file")
+    default = "1" if voices else str(keep)
+    while True:
+        answer = _ask("Choice", default)
+        if answer.isdigit() and 1 <= int(answer) <= len(options):
+            return options[int(answer) - 1]
+        if answer == str(keep):
+            return None
+        if answer.isdigit():
+            print(f"  Pick 1-{keep}, or type a path.")
+            continue
+        resolved = _resolve_voice(answer)
+        if resolved:
+            return resolved
+
+
+def _slot_provider_key(cfg: dict, url: str, fallback: str) -> str:
+    """Reuse a ``providers:`` entry already pointing at *url* (e.g. one written by hand)."""
+    providers = cfg.get("providers")
+    if isinstance(providers, dict):
+        for key, entry in providers.items():
+            if isinstance(entry, dict) and _norm_url(entry.get("base_url")) == _norm_url(url):
+                return str(key)
+    return fallback
+
+
+def _pin_slot(config_path: Path, slot: int, label: str) -> bool:
+    """Send ``id_slot`` with every request this config's agent makes to its llama-server."""
+    from hermes_cli.config_backend import write_config_key
+
+    cfg = _read_yaml(config_path)
+    url = _base_url(cfg)
+    if not url:
+        print(f"⚠ {label}: no model.base_url in {config_path}; set the model first, then rerun to pin a slot.")
+        return False
+    key = _slot_provider_key(cfg, url, "llama-server-slot")
+    existing = ((cfg.get("providers") or {}).get(key) or {}) if isinstance(cfg.get("providers"), dict) else {}
+    extra_body = dict(existing.get("extra_body") or {}) if isinstance(existing, dict) else {}
+    extra_body.update({"id_slot": slot, "cache_prompt": True})
+    write_config_key(config_path, f"providers.{key}.base_url", url)
+    write_config_key(config_path, f"providers.{key}.extra_body", extra_body)
+    print(f"✓ {label}: llama-server slot {slot} ({url}, providers.{key})")
+    return True
+
+
 def setup(args: argparse.Namespace) -> int:
+    from hermes_constants import get_default_hermes_root, get_hermes_home
+
+    home = get_hermes_home()
+    is_default = home.resolve() == get_default_hermes_root().resolve()
+    cfg = _read_yaml(home / "config.yaml")
+    interactive = not args.yes and sys.stdin.isatty() and sys.stdout.isatty()
+
+    # ── choices ──────────────────────────────────────────────────────────────
     voice = None
     if args.voice:
         voice = _resolve_voice(args.voice)
         if voice is None:
             return 1
+    elif interactive:
+        current = str(((cfg.get("tts") or {}).get("piper") or {}).get("voice") or "")
+        voice = _choose_voice(home, current)
 
+    allow = args.allow
+    if allow is None and interactive:
+        answer = _ask("\nWhich speakers may talk to it? Enter = every speaker on the LAN, or list ids "
+                      "(e.g. kitchen,lounge)", "")
+        allow = answer or None
+
+    keep_thinking = bool(args.keep_thinking)
+    if args.keep_thinking is None and interactive:
+        keep_thinking = not _yes("Turn thinking off for fast replies?", True)
+
+    whisper = args.whisper_model or (_ask("Whisper model for speech-to-text", "base.en") if interactive
+                                     else "base.en")
+    port = args.port
+    if port is None and interactive:
+        answer = _ask("Listen port", "10400")
+        port = int(answer) if answer.isdigit() and answer != "10400" else None
+
+    slot, main_slot = None, None
+    if not args.no_slot:
+        url = _base_url(cfg)
+        if args.slot is not None:
+            slot = args.slot
+        elif interactive and url:
+            answer = _ask(f"\nllama-server slot for voice at {url} (n = don't pin)", "1")
+            slot = int(answer) if answer.isdigit() else None
+        if slot is not None and not is_default:
+            if args.main_slot is not None:
+                main_slot = args.main_slot
+            elif interactive:
+                answer = _ask("Slot for your main agent, so it never uses the voice slot (n = leave it)",
+                              "0" if slot != 0 else "1")
+                main_slot = int(answer) if answer.isdigit() else None
+        if main_slot is not None and main_slot == slot:
+            print("⚠ The main agent can't share the voice slot; leaving the main agent unpinned.")
+            main_slot = None
+
+    if interactive and not _yes("\nWrite these settings?", True):
+        print("Nothing changed.")
+        return 1
+    print()
+
+    # ── writes ───────────────────────────────────────────────────────────────
     _set(f"{PLATFORM_KEY}.enabled", True)
-    if args.port:
-        _set(f"{PLATFORM_KEY}.extra.port", args.port)
-    if args.allow:
-        _set("SUPERNOVA_SATELLITE_ALLOWED_USERS", args.allow.replace(" ", ""))
+    if port:
+        _set(f"{PLATFORM_KEY}.extra.port", port)
+    if allow:
+        _set("SUPERNOVA_SATELLITE_ALLOWED_USERS", allow.replace(" ", ""))
         _set("SUPERNOVA_SATELLITE_ALLOW_ALL_USERS", "false")
     else:
         # The listener already refuses addresses outside the LAN (allowed_networks).
         _set("SUPERNOVA_SATELLITE_ALLOW_ALL_USERS", "true")
 
-    if not args.keep_thinking:
+    if not keep_thinking:
         _set("agent.reasoning_effort", "none")
     _set("stt.provider", "local")
-    _set("stt.local.model", args.whisper_model)
+    _set("stt.local.model", whisper)
     if voice:
         _set("tts.provider", "piper")
         _set("tts.piper.voice", voice)
@@ -109,10 +269,19 @@ def setup(args: argparse.Namespace) -> int:
     # small request that would evict a pinned slot.
     _set("privacy.redact_pii", True)
     _set("auxiliary.title_generation.model_upgrade_enabled", False)
+    if slot is not None:
+        _pin_slot(home / "config.yaml", slot, "voice agent")
+    if main_slot is not None:
+        _pin_slot(get_default_hermes_root() / "config.yaml", main_slot, "main agent")
+    if slot is not None:
+        print("  llama-server needs --parallel with enough slots, and -c large enough that each slot "
+              "gets 64K or more (-c is split between slots).")
 
     print()
-    print("Satellite voice agent configured. Restart the gateway to apply; if this profile isn't served\n"
-          "by it yet, run  hermes gateway migrate  so the one gateway serves it too.")
+    print("Satellite voice agent configured. Apply it with:  <profile> gateway stop && <profile> gateway "
+          "start\n(if this profile isn't served by the gateway yet:  hermes gateway migrate)")
+    if main_slot is not None:
+        print("The main agent picks up its slot on:  hermes gateway restart")
     if voice:
         try:
             import piper  # noqa: F401
