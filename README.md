@@ -192,7 +192,14 @@ default agent's `.env`, not the voice agent's; faster-whisper (`stt.provider: lo
 - **Byte-stable prompt:** hybrid models (e.g. Qwen 3.5+/4 A3B) can't partially reuse a cache, so any
   change early in the prompt reprocesses all of it. `satellite setup` turns on `privacy.redact_pii`
   (drops the per-wake thread id from the system prompt) and turns off model-written chat titles
-  (a separate small request that would evict the slot).
+  (a separate small request that would evict the slot). The plugin also moves the volatile end of
+  the system prompt (memory notes, skills index, date) into a context block at the top of the first
+  user message and sorts the tools, so the system prompt and tools are identical on every wake (and every
+  new web chat with the voice agent) even after a memory is saved. If they still change, the gateway log says
+  `voice prompt prefix changed (system prompt|tool list)`.
+- **Big tool results:** a tool that returns a lot (for example a smart-home "live context" dump of
+  every entity) is processed like any other prompt text, at a few hundred tokens a second.
+  Expose fewer entities, or leave that tool out of the voice agent.
 - **KV cache:** give voice its own slot so a long work session never evicts the voice prompt.
   Either run llama-server with `--parallel 2` (requests land on the slot whose cached prompt matches
   best), or run a second llama-server on another port for the voice agent.
@@ -238,6 +245,7 @@ python scripts/fake_satellite.py --host jetson.lan --id test --idle      # wait 
 | `supernova_satellite/tts_stream.py` | `satellite_sentences`: sentence-at-a-time speech for non-streaming TTS providers |
 | `supernova_satellite/tools.py` | `end_conversation` |
 | `supernova_satellite/cues.py` | short spoken cues while tools run |
+| `supernova_satellite/prefix.py` | keeps the system prompt and tool list byte-identical across wakes |
 | `supernova_satellite/guard.py` | forces the turn after a hang-up to be silent; no hang-up after a question |
 | `supernova_satellite/spoken.py` | strips model reasoning from anything spoken |
 | `supernova_satellite/cli.py` | `hermes satellite setup` / `disable` |
