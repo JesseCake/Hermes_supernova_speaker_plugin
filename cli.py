@@ -36,6 +36,9 @@ def register_cli(parser: argparse.ArgumentParser) -> None:
     p.add_argument("--main-slot", type=int, default=None,
                    help="llama-server slot for the main (default) agent, so it never uses the voice "
                         "slot (default 0)")
+    p.add_argument("--aux-slot", type=int, default=None,
+                   help="llama-server slot for this agent's background calls (memory lookups, reviews, "
+                        "titles...), so they never evict the voice slot (default: the main agent's slot)")
     p.add_argument("--no-slot", action="store_true", help="Don't pin llama-server slots")
     p.add_argument("-y", "--yes", action="store_true", help="Ask nothing; use flags and defaults")
     subs.add_parser("disable", help="Stop this profile listening for satellites")
@@ -112,8 +115,24 @@ def _read_yaml(path: Path) -> dict:
 
 
 def _base_url(cfg: dict) -> str:
+    """The agent's model endpoint: ``model.base_url``, else the named custom provider it points at."""
     model = cfg.get("model")
-    return str(model.get("base_url") or "").strip() if isinstance(model, dict) else ""
+    if not isinstance(model, dict):
+        return ""
+    url = str(model.get("base_url") or "").strip()
+    provider = str(model.get("provider") or "").strip()
+    if url or not provider.lower().startswith("custom:"):
+        return url
+    name = provider.split(":", 1)[1].strip().lower()
+    providers = cfg.get("providers")
+    if isinstance(providers, dict):
+        for key, entry in providers.items():
+            if isinstance(entry, dict) and name in (str(key).lower(), str(entry.get("name") or "").lower()):
+                return str(entry.get("base_url") or "").strip()
+    for entry in cfg.get("custom_providers") or []:
+        if isinstance(entry, dict) and str(entry.get("name") or "").lower() == name:
+            return str(entry.get("base_url") or "").strip()
+    return ""
 
 
 def _norm_url(url: str) -> str:
@@ -173,7 +192,17 @@ def _pin_slot(config_path: Path, slot: int, label: str) -> bool:
     if not url:
         print(f"⚠ {label}: no model.base_url in {config_path}; set the model first, then rerun to pin a slot.")
         return False
-    key = _slot_provider_key(cfg, url, "llama-server-slot")
+    model = cfg.get("model") if isinstance(cfg.get("model"), dict) else {}
+    named = str(model.get("provider") or "")
+    named = named.split(":", 1)[1].strip() if named.lower().startswith("custom:") else ""
+    providers = cfg.get("providers") if isinstance(cfg.get("providers"), dict) else {}
+    key = next((k for k in providers if str(k).lower() == named.lower()), "") if named else ""
+    if not key and named and any(isinstance(e, dict) and str(e.get("name") or "").lower() == named.lower()
+                                 for e in cfg.get("custom_providers") or []):
+        print(f"⚠ {label}: its provider '{named}' is under custom_providers; add "
+              f"extra_body: {{id_slot: {slot}, cache_prompt: true}} to that entry by hand.")
+        return False
+    key = key or _slot_provider_key(cfg, url, "llama-server-slot")
     existing = ((cfg.get("providers") or {}).get(key) or {}) if isinstance(cfg.get("providers"), dict) else {}
     extra_body = dict(existing.get("extra_body") or {}) if isinstance(existing, dict) else {}
     extra_body.update({"id_slot": slot, "cache_prompt": True})
@@ -181,6 +210,32 @@ def _pin_slot(config_path: Path, slot: int, label: str) -> bool:
     write_config_key(config_path, f"providers.{key}.extra_body", extra_body)
     print(f"✓ {label}: llama-server slot {slot} ({url}, providers.{key})")
     return True
+
+
+# Background tasks that must stay on the voice slot: ``voice_chat`` IS the voice turn's own route.
+_AUX_KEEP = {"voice_chat"}
+
+
+def _aux_tasks() -> list[str]:
+    """Hermes' auxiliary (background) LLM tasks that take ``extra_body``."""
+    try:
+        from hermes_cli.config_defaults import DEFAULT_CONFIG
+
+        aux = DEFAULT_CONFIG.get("auxiliary") or {}
+        return [k for k, v in aux.items() if isinstance(v, dict) and "extra_body" in v and k not in _AUX_KEEP]
+    except Exception:
+        return ["compression", "title_generation", "memory_query_rewrite", "background_review", "curator",
+                "approval", "mcp", "vision", "tts_audio_tags"]
+
+
+def _pin_aux_slot(config_path: Path, slot: int) -> None:
+    """Background calls inherit the voice slot's ``id_slot`` and evict its warm cache; send them
+    to another slot. A task-level ``extra_body`` overrides the provider's."""
+    from hermes_cli.config_backend import write_config_keys
+
+    tasks = _aux_tasks()
+    write_config_keys(config_path, {f"auxiliary.{t}.extra_body.id_slot": slot for t in tasks})
+    print(f"✓ background calls ({len(tasks)} tasks: memory lookups, reviews, compression...): slot {slot}")
 
 
 def setup(args: argparse.Namespace) -> int:
@@ -218,7 +273,7 @@ def setup(args: argparse.Namespace) -> int:
         answer = _ask("Listen port", "10400")
         port = int(answer) if answer.isdigit() and answer != "10400" else None
 
-    slot, main_slot = None, None
+    slot, main_slot, aux_slot = None, None, None
     if not args.no_slot:
         url = _base_url(cfg)
         if args.slot is not None:
@@ -236,6 +291,19 @@ def setup(args: argparse.Namespace) -> int:
         if main_slot is not None and main_slot == slot:
             print("⚠ The main agent can't share the voice slot; leaving the main agent unpinned.")
             main_slot = None
+        if slot is not None:
+            default_aux = main_slot if main_slot is not None else (0 if slot != 0 else 1)
+            if args.aux_slot is not None:
+                aux_slot = args.aux_slot
+            elif interactive:
+                answer = _ask("Slot for this agent's background calls (memory lookups, reviews; "
+                              "n = leave them on the voice slot)", str(default_aux))
+                aux_slot = int(answer) if answer.isdigit() else None
+            else:
+                aux_slot = default_aux
+            if aux_slot == slot:
+                print("⚠ Background calls on the voice slot would evict its cache; leaving them as they are.")
+                aux_slot = None
 
     if interactive and not _yes("\nWrite these settings?", True):
         print("Nothing changed.")
@@ -273,6 +341,8 @@ def setup(args: argparse.Namespace) -> int:
         _pin_slot(home / "config.yaml", slot, "voice agent")
     if main_slot is not None:
         _pin_slot(get_default_hermes_root() / "config.yaml", main_slot, "main agent")
+    if aux_slot is not None:
+        _pin_aux_slot(home / "config.yaml", aux_slot)
     if slot is not None:
         print("  llama-server needs --parallel with enough slots, and -c large enough that each slot "
               "gets 64K or more (-c is split between slots).")

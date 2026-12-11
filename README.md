@@ -66,6 +66,7 @@ Whisper model for speech-to-text [base.en]:
 Listen port [10400]:
 llama-server slot for voice at http://jetson.lan:8080/v1 (n = don't pin) [1]:
 Slot for your main agent, so it never uses the voice slot (n = leave it) [0]:
+Slot for this agent's background calls (memory lookups, reviews, titles) [0]:
 Write these settings? (Y/n):
 ```
 
@@ -81,6 +82,7 @@ Piper's download cache. Anything given as an option is not asked; `-y` asks noth
 | `--keep-thinking` | thinking off | Leave `agent.reasoning_effort` alone |
 | `--slot N` | 1 | llama-server slot for the voice agent (`id_slot` on every request) |
 | `--main-slot N` | 0 | llama-server slot for the main agent, written to `~/.hermes/config.yaml` |
+| `--aux-slot N` | main slot, or 0 | llama-server slot for the voice agent's background calls (memory lookup, memory review, compression, titles); must differ from `--slot` |
 | `--no-slot` | | Don't pin slots |
 | `--no-cuda` | CUDA on | Run Piper on the CPU |
 | `-y` | | Ask nothing |
@@ -118,6 +120,10 @@ privacy:
 auxiliary:
   title_generation:
     model_upgrade_enabled: false        # no separate title request to evict the voice slot
+    extra_body: {id_slot: 0}            # with a slot chosen: every background task
+  memory_query_rewrite:                 # (memory lookup each turn, background_review,
+    extra_body: {id_slot: 0}            #  compression, curator, ...) goes to the aux slot
+  # ...one entry per background task, except voice_chat
 providers:
   llama-server-slot:                    # only with a slot chosen
     base_url: http://jetson.lan:8080/v1 # same as model.base_url
