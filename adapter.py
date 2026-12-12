@@ -326,7 +326,7 @@ class SupernovaSatelliteAdapter(BasePlatformAdapter):
         ep = self.server.get(chat_id)
         if ep is None or self._loop is None:
             return False
-        if not self._cues or ep.turn_token is None:
+        if self._cues is None or ep.turn_token is None:
             return True
         from .cues import cue_for
         phrase = cue_for(self._cues, tool_name).strip()
@@ -338,7 +338,10 @@ class SupernovaSatelliteAdapter(BasePlatformAdapter):
         return True
 
     def _fixed_phrases_extra(self) -> set[str]:
-        return {p for p in (self._cues or {}).values() if p}
+        if self._cues is None:
+            return set()
+        from .cues import all_phrases
+        return all_phrases(self._cues)
 
     def cancel_end(self, chat_id: str) -> bool:
         """Undo ``request_end`` for the current turn (the reply ended with a question)."""

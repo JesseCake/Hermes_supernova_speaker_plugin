@@ -180,7 +180,7 @@ platforms:
       close_phrase: "finish conversation"
       allowed_networks: "127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,::1/128,fc00::/7,fe80::/10"
       token: ""                    # if set, speakers must send it in their HELO (or SUPERNOVA_SATELLITE_TOKEN)
-      tool_cues:                   # spoken while a tool runs; "" silences one, false turns all off
+      tool_cues:                   # see "Tool cues" below
         web: "Let me look that up."
         memory: ""
 ```
@@ -198,6 +198,35 @@ voice cron create "0 7 * * *" "Give me a 2-sentence weather summary for today" \
 
 If the speaker is mid-conversation, the announcement waits until it hangs up. The gateway must be
 running, since the speakers are connected to it; a separate `hermes send` process can't reach them.
+
+### Tool cues
+
+While the agent uses a tool, the speaker says a short phrase instead of going quiet: "Searching.",
+"Adding that.", "Checking the trains." Only the phrase is spoken, never the tool's output. Each
+phrase is said at most once per question, never over the answer, and the audio is made once at
+startup so it plays instantly. Cues only happen on the speakers.
+
+The phrase for a tool comes from, first match wins:
+
+1. **Your config**, `tool_cues` above, by tool name (`lists_add`) or toolset name (`web`).
+   `""` silences one, `tool_cues: false` turns them all off.
+2. **The tool's own plugin.** A plugin can carry its phrases as a plain table in its code. Only the
+   speakers read it, so it changes nothing anywhere else:
+
+   ```python
+   SPOKEN_CUES = {"lists_add": "Adding that.", "lists_show": "Checking the list."}
+   ```
+
+   [Lists](https://github.com/JesseCake/hermes_named_lists),
+   [recipes](https://github.com/JesseCake/hermes_recipes),
+   [train times](https://github.com/JesseCake/hermes_ptv_melbourne) and
+   [memory](https://github.com/JesseCake/hermes_supernova_memory) all do.
+3. **Built-in phrases** for Hermes' own tools: "Searching." (web), "Reading that page.", "Checking
+   online." (browser), "Checking my notes." (memory), "Setting that up." (scheduled jobs), "Having a
+   look." (images), "Making that now." (image generation).
+4. **"Working."** for anything else. Change it with `"*": "One moment."`, or `"*": ""` to keep
+   unknown tools quiet. The hang-up, clarifying questions, the agent's planning notes and speech
+   never get a cue.
 
 ### Voice ID
 
