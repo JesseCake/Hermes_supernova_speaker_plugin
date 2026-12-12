@@ -269,9 +269,10 @@ everyone enrolled (about 70 ms on a Jetson CPU). A person is accepted only if th
 enough *and* clearly ahead of the next person; otherwise the speaker is unknown. Within one
 conversation the answer is sticky: a short "yes" or "thanks" keeps whoever was recognised before,
 and switching to someone else needs a clear match on a longer utterance. A recognised person's
-message reaches the agent as `[Speaker: Jesse] what's on today?`, and Hermes passes them on as the
-message's author (for memory providers). The speaker itself stays the conversation's user, so
-`SUPERNOVA_SATELLITE_ALLOWED_USERS` keeps listing satellite ids.
+message reaches the agent as `[Speaker: Jesse] what's on today?`. That tag is the only place the
+person travels: Hermes refuses extra metadata on messages from adapters like this one, and the
+speaker itself stays the conversation's user, so `SUPERNOVA_SATELLITE_ALLOWED_USERS` keeps listing
+satellite ids. A memory provider that wants per-person memory reads the tag (supernova-memory does).
 
 **Install:** nothing to do. `sherpa-onnx` is in `pyproject.toml`, so Hermes installs it with the
 plugin; the model (30 MB, checksum-verified) is downloaded on first start into

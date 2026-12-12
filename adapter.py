@@ -253,8 +253,9 @@ class SupernovaSatelliteAdapter(BasePlatformAdapter):
         return str(result.get("transcript") or "")
 
     async def on_utterance(self, ep: Endpoint, text: str, turn_token: str) -> None:
-        # The speaker stays the session's user (routing and the allowed-users list key on it); the
-        # person voice ID recognised is this message's author, which Hermes passes to memory.
+        # The speaker stays the session's user (routing and the allowed-users list key on it). Who
+        # voice ID recognised travels only as the [Speaker: Name] tag in the text: Hermes refuses
+        # adapter metadata on native messages (all but WhatsApp's), so a turn_author can't be set.
         source = self.build_source(chat_id=ep.endpoint_id, chat_name=ep.name, chat_type="dm",
                                    user_id=ep.endpoint_id, user_name=ep.name, thread_id=ep.thread_id)
         person = getattr(ep, "person", None)
@@ -267,9 +268,6 @@ class SupernovaSatelliteAdapter(BasePlatformAdapter):
         event = MessageEvent(text=text, message_type=MessageType.VOICE, source=source,
                              message_id=turn_token, timestamp=datetime.datetime.now(),
                              channel_prompt=channel_prompt)
-        if person is not None:
-            event.user_id, event.user_name = person.person_id, person.name
-            event.metadata["turn_author"] = {"id": person.person_id, "name": person.name, "is_bot": False}
         from gateway.platforms.helpers import sender_may_see_activity
         if not sender_may_see_activity(self, event):
             # The gateway would drop it without finishing the turn; tell the person instead of hanging.
