@@ -35,20 +35,45 @@ creates for that profile (same as `hermes -p voice`); its home is `~/.hermes/pro
 
 ```bash
 hermes profile create voice
-git clone https://github.com/JesseCake/hermes-supernova-satellite ~/src/hermes-supernova-satellite
+git clone https://github.com/JesseCake/Hermes_supernova_speaker_plugin ~/hermes_supernova_satellite
 mkdir -p ~/.hermes/profiles/voice/plugins
-ln -s ~/src/hermes-supernova-satellite/supernova_satellite ~/.hermes/profiles/voice/plugins/supernova_satellite
-voice plugins enable supernova-satellite      # installs numpy + onnxruntime into Hermes' environment
+ln -s ~/hermes_supernova_satellite ~/.hermes/profiles/voice/plugins/supernova_satellite
+voice plugins enable supernova-satellite      # installs numpy, onnxruntime and sherpa-onnx into Hermes' environment
 voice satellite setup                          # asks for voice, speakers, slots, ...
 hermes gateway migrate                         # one gateway serves both agents (see below)
+voice satellite enroll YourName                # optional: voice ID (see "Voice ID" below)
 ```
 
 Use an absolute path (or `~`) for the symlink target: a relative one is resolved from inside
-`plugins/` and ends up broken. The folder to link is the inner `supernova_satellite/`, the one
-holding `plugin.yaml`.
+`plugins/` and ends up broken. Link the repository folder itself (the one holding `plugin.yaml`).
+The plugin's Python dependencies come from `pyproject.toml`; Hermes installs them into its own
+environment, so there is nothing to `pip install` by hand. The voice ID model downloads itself on
+first start.
 
 The only thing left to configure by hand is the model (`voice model`, or `model:` in the
 profile's config.yaml), pointed at the llama-server slot you keep for voice.
+
+### Updating
+
+```bash
+cd ~/hermes_supernova_satellite && git pull
+hermes gateway restart
+```
+
+On restart Hermes rebuilds its environment from every enabled plugin's `pyproject.toml`. If an
+update adds a dependency that clashes with something Hermes itself pins, **Hermes switches the
+plugin off** rather than break the gateway: the speakers then can't connect, and the voice
+profile's config lists `supernova-satellite` under `plugins.disabled`. To check and fix:
+
+```bash
+voice plugins show supernova-satellite                 # "Status: disabled"?
+grep -o '"message": "[^"]*supernova[^"]*' ~/.hermes/logs/update_receipts/latest.json   # why
+voice plugins enable supernova-satellite               # once fixed: installs dependencies, re-enables
+hermes gateway restart
+```
+
+`latest.json` is the most recent environment rebuild that had something to report, so after a fix
+it can still show the old problem; `voice plugins show` gives the current status.
 
 ### `voice satellite setup`
 
@@ -250,7 +275,12 @@ message's author (for memory providers). The speaker itself stays the conversati
 
 **Install:** nothing to do. `sherpa-onnx` is in `pyproject.toml`, so Hermes installs it with the
 plugin; the model (30 MB, checksum-verified) is downloaded on first start into
-`~/.cache/hermes-supernova-satellite/`. Voiceprints live in the profile, in
+`~/.cache/hermes-supernova-satellite/`. The requirement is deliberately loose (`sherpa-onnx>=1.12`):
+Hermes pins its own version for wake-word support (1.13.8 at the time of writing), and a stricter
+range would make Hermes disable the plugin (see "Updating").
+After a restart the gateway log (`~/.hermes/profiles/voice/logs/agent.log`) says
+`voice ID on, <who is enrolled> (<voiceprint folder>)`, and each utterance logs a line like
+`speaker jesse (score 0.72, +0.35, 1.6s)`. Voiceprints live in the profile, in
 `<profile home>/supernova_satellite/voices/<person>.json`.
 
 **Tuning** (`platforms.supernova_satellite.extra.voice_id` in the voice profile's config.yaml):
@@ -275,37 +305,36 @@ accepted. To check them on your own voices, record a few `<name>_<n>.wav` files 
 
 ## Tests
 
-```bash
-pip install numpy onnxruntime sherpa-onnx pytest pytest-asyncio
-pytest                      # protocol, audio, endpointing and the full satellite state machine
-```
-
-`tests/test_voiceid.py` also runs enrolment and identification end to end over TCP when given
-recordings and a model (see the top of the file for `VOICEID_TEST_AUDIO` / `VOICEID_TEST_MODEL`).
-
-`scripts/fake_satellite.py` speaks the protocol from the command line, against a real Hermes:
+Run them in a separate virtual environment (not Hermes' own):
 
 ```bash
-python scripts/fake_satellite.py --host jetson.lan --port 10400 --id test --wav question.wav --save-replies out/
-python scripts/fake_satellite.py --host jetson.lan --id test --idle      # wait for announcements
+python3 -m venv ~/venvs/satellite-tests
+~/venvs/satellite-tests/bin/pip install numpy onnxruntime sherpa-onnx pytest
+~/venvs/satellite-tests/bin/python -m pytest ~/hermes_supernova_satellite/tests
 ```
+
+`tests/test_voiceid.py` covers the voiceprint store, matching, sticky identification and the
+enrolment hand-off. Given recordings and a model it also runs enrolment and identification end to
+end through the real satellite server over TCP, with a simulated satellite streaming the audio
+(see the top of the file for `VOICEID_TEST_AUDIO`, `VOICEID_TEST_MODEL` and `VOICEID_TEST_VAD`).
 
 ## Layout
 
 | File | What |
 | --- | --- |
-| `supernova_satellite/protocol.py` | Frame codec (`<4sI` tag + length), HELO parsing |
-| `supernova_satellite/server.py` | TCP server, endpoint registry, turn-taking state machine (no Hermes imports) |
-| `supernova_satellite/endpointing.py`, `vad.py` | Silero VAD and utterance endpointing |
-| `supernova_satellite/audio.py` | Resampling and decoding to 16 kHz int16 |
-| `supernova_satellite/adapter.py` | The Hermes `BasePlatformAdapter` |
-| `supernova_satellite/tts_stream.py` | `satellite_sentences`: sentence-at-a-time speech for non-streaming TTS providers |
-| `supernova_satellite/tools.py` | `end_conversation`; also hangs up when the model writes the call as text (`<end_conversation>`) |
-| `supernova_satellite/cues.py` | short spoken cues while tools run |
-| `supernova_satellite/prefix.py` | keeps the system prompt and tool list byte-identical across wakes |
-| `supernova_satellite/guard.py` | forces the turn after a hang-up to be silent; no hang-up after a question |
-| `supernova_satellite/spoken.py` | strips model reasoning from anything spoken |
-| `supernova_satellite/voiceid.py` | voice ID: model download, voiceprint store, matching, enrolment |
-| `supernova_satellite/enrol.py` | hand-off between `satellite enroll` and the gateway (request/status files) |
-| `supernova_satellite/cli.py` | `hermes satellite setup` / `disable` / `enroll` / `voices` / `forget` |
+| `protocol.py` | Frame codec (`<4sI` tag + length), HELO parsing |
+| `server.py` | TCP server, endpoint registry, turn-taking state machine (no Hermes imports) |
+| `endpointing.py`, `vad.py` | Silero VAD and utterance endpointing |
+| `audio.py` | Resampling and decoding to 16 kHz int16 |
+| `adapter.py` | The Hermes `BasePlatformAdapter` |
+| `tts_stream.py` | `satellite_sentences`: sentence-at-a-time speech for non-streaming TTS providers |
+| `tools.py` | `end_conversation`; also hangs up when the model writes the call as text (`<end_conversation>`) |
+| `cues.py` | short spoken cues while tools run |
+| `prefix.py` | keeps the system prompt and tool list byte-identical across wakes |
+| `guard.py` | forces the turn after a hang-up to be silent; no hang-up after a question |
+| `spoken.py` | strips model reasoning from anything spoken |
+| `voiceid.py` | voice ID: model download, voiceprint store, matching, enrolment |
+| `enrol.py` | hand-off between `satellite enroll` and the gateway (request/status files) |
+| `cli.py` | `hermes satellite setup` / `disable` / `enroll` / `voices` / `forget` |
 | `scripts/eval_voiceid.py` | tune voice ID thresholds on your own recordings |
+| `tests/test_voiceid.py` | voice ID tests, including an end-to-end run over TCP |
