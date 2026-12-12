@@ -57,11 +57,11 @@ PLATFORM_HINT = (
     "end_conversation.\n"
     "Write your spoken reply BEFORE calling end_conversation. After it returns, answer with exactly "
     "NO_REPLY so nothing is said twice.\n\n"
-    "A message may start with [Speaker: Name]: that person was recognised by their voice, so you "
-    "know who you are talking to. Never read the tag aloud. Without it you don't know who is "
-    "speaking: don't guess a name.")
+    "A message may start with [Identified by voice: Name]: the speaker recognised that person by "
+    "their voice, so you know who you are talking to. Never read the tag aloud. Without it you "
+    "don't know who is speaking: don't guess a name.")
 
-SPEAKER_TAG = "[Speaker: {name}] "
+SPEAKER_TAG = "[Identified by voice: {name}] "
 
 _MD = re.compile(r"[*_`#>~]|\[([^\]]*)\]\([^)]*\)")
 
@@ -254,7 +254,7 @@ class SupernovaSatelliteAdapter(BasePlatformAdapter):
 
     async def on_utterance(self, ep: Endpoint, text: str, turn_token: str) -> None:
         # The speaker stays the session's user (routing and the allowed-users list key on it). Who
-        # voice ID recognised travels only as the [Speaker: Name] tag in the text: Hermes refuses
+        # voice ID recognised travels only as the [Identified by voice: Name] tag in the text: Hermes refuses
         # adapter metadata on native messages (all but WhatsApp's), so a turn_author can't be set.
         source = self.build_source(chat_id=ep.endpoint_id, chat_name=ep.name, chat_type="dm",
                                    user_id=ep.endpoint_id, user_name=ep.name, thread_id=ep.thread_id)

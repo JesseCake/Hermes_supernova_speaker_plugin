@@ -246,7 +246,7 @@ seconds; the command shows progress and reports when it's done. Nothing said dur
 reaches the agent, and no restart is needed.
 
 From then on a recognised person's message reaches the agent as
-`[Speaker: Jesse] what's on today?`. Someone who isn't recognised gets no tag; the agent then
+`[Identified by voice: Jesse] what's on today?`. Someone who isn't recognised gets no tag; the agent then
 doesn't know who it's talking to. Voice ID is for personalisation, not security: a recording or a
 good impression can fool it, so don't let it unlock anything.
 
@@ -344,7 +344,7 @@ file, the next wake on a matching speaker claims it and records instead of chatt
 follows a status file until it's done. Voiceprints are stored per profile in
 `<profile home>/supernova_satellite/voices/<person>.json`.
 
-The person travels to the agent only as the `[Speaker: Name]` tag: Hermes refuses extra metadata on
+The person travels to the agent only as the `[Identified by voice: Name]` tag: Hermes refuses extra metadata on
 messages from adapters like this one, and the speaker stays the conversation's user so the
 allowed-speakers list keeps working. [supernova-memory](https://github.com/JesseCake/hermes_supernova_memory)
 reads the tag to give each person their own memories.

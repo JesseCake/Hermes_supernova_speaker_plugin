@@ -39,7 +39,8 @@ _HANGUP_TEXT = re.compile(
 
 
 # The voice-ID tag the plugin puts in front of a recognised person's message, if the model echoes it.
-_SPEAKER_TAG = re.compile(r"\[\s*Speaker\s*:[^\]\n]{0,60}\]\s*", re.IGNORECASE)
+# "[Speaker: Name]" is the older form.
+_SPEAKER_TAG = re.compile(r"\[\s*(?:Speaker|Identified by voice)\s*:[^\]\n]{0,60}\]\s*", re.IGNORECASE)
 
 
 def has_text_hangup(text: str) -> bool:
