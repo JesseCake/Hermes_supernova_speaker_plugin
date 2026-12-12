@@ -52,7 +52,7 @@ each profile: `voice` below is the same as `hermes -p voice`.
 
 ```bash
 hermes profile create voice
-git clone https://github.com/JesseCake/Hermes_supernova_speaker_plugin ~/hermes_supernova_satellite
+git clone https://github.com/JesseCake/hermes_supernova_speaker_plugin ~/hermes_supernova_satellite
 mkdir -p ~/.hermes/profiles/voice/plugins
 ln -s ~/hermes_supernova_satellite ~/.hermes/profiles/voice/plugins/supernova_satellite
 voice plugins enable supernova-satellite     # installs the Python dependencies into Hermes
