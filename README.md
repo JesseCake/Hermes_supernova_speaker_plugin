@@ -1,4 +1,4 @@
-# Supernova satellites for Hermes
+# Supernova satellite speakers for Hermes
 
 Smart speakers for [Hermes Agent](https://github.com/NousResearch/hermes-agent): wake a speaker,
 talk, and Hermes answers out loud. It knows who is speaking, can announce things unprompted, and
