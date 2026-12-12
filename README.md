@@ -23,9 +23,9 @@ Point a satellite's `voice_server.host` (or `config.h` server host) at the machi
 | "finish conversation" phrase, `BYE0` button, 30 s idle | Same |
 | `INT0` barge-in | Drops queued speech and interrupts the Hermes turn |
 | Server-initiated `CALL` with an announcement | Anything Hermes delivers to a speaker outside a conversation (cron `deliver=`, `send_message`) is announced via `CALL`; replying continues the conversation |
+| Speaker identification (resemblyzer) | Voice ID with a newer, faster model (CAM++ via sherpa-onnx); enrol through the speakers with `voice satellite enroll NAME` |
 
-Not ported yet (planned): speaker identification (resemblyzer) and Supernova's user registry /
-relay sessions.
+Not ported yet (planned): Supernova's user registry / relay sessions.
 
 ## Install
 
@@ -219,12 +219,69 @@ If the speaker is mid-conversation, the announcement waits until it hangs up. De
 voice gateway to be running (the satellites are connected to it); `hermes send` from a separate
 process can't reach them.
 
+### Voice ID
+
+The plugin recognises who is speaking, so the agent knows it's talking to Jesse and not Dean.
+
+**Enrol each person once**, through a speaker (so it learns their voice through the same
+microphones it will hear them on):
+
+```bash
+voice satellite enroll Jesse              # then wake any speaker within 2 minutes
+voice satellite enroll Dean --speaker kitchen
+voice satellite enroll Jesse --add        # add more voiceprints, e.g. from another room's speaker
+voice satellite voices                    # who is enrolled
+voice satellite forget Dean
+```
+
+The speaker says "Hi Jesse, let's learn your voice" and asks them to talk naturally for about 20
+seconds; the command shows progress and reports when it's done. Nothing said during enrolment
+reaches the agent. No restart is needed: the next utterance is already identified. The gateway
+must be running, since it owns the speakers.
+
+**What happens on each utterance:** while Whisper transcribes, the plugin compares the voice with
+everyone enrolled (about 70 ms on a Jetson CPU). A person is accepted only if their score is high
+enough *and* clearly ahead of the next person; otherwise the speaker is unknown. Within one
+conversation the answer is sticky: a short "yes" or "thanks" keeps whoever was recognised before,
+and switching to someone else needs a clear match on a longer utterance. A recognised person's
+message reaches the agent as `[Speaker: Jesse] what's on today?`, and Hermes passes them on as the
+message's author (for memory providers). The speaker itself stays the conversation's user, so
+`SUPERNOVA_SATELLITE_ALLOWED_USERS` keeps listing satellite ids.
+
+**Install:** nothing to do. `sherpa-onnx` is in `pyproject.toml`, so Hermes installs it with the
+plugin; the model (30 MB, checksum-verified) is downloaded on first start into
+`~/.cache/hermes-supernova-satellite/`. Voiceprints live in the profile, in
+`<profile home>/supernova_satellite/voices/<person>.json`.
+
+**Tuning** (`platforms.supernova_satellite.extra.voice_id` in the voice profile's config.yaml):
+
+```yaml
+platforms:
+  supernova_satellite:
+    extra:
+      voice_id:
+        enabled: true        # false turns voice ID off
+        threshold: 0.35      # minimum score to accept anyone
+        margin: 0.08         # how far ahead of the next person they must be
+        enrol_seconds: 20    # speech needed to finish an enrolment
+        model_path: ""       # use this .onnx instead of the downloaded model
+```
+
+The defaults come from `scripts/eval_voiceid.py` on two people recorded through three satellites:
+97% of 0.8–3 s clips identified, the rest left unknown, none given to the wrong person, no stranger
+accepted. To check them on your own voices, record a few `<name>_<n>.wav` files per person
+(16 kHz mono, ideally through different speakers) and run
+`python scripts/eval_voiceid.py ~/recordings --stranger someone_else.wav`.
+
 ## Tests
 
 ```bash
-pip install numpy onnxruntime pytest pytest-asyncio
+pip install numpy onnxruntime sherpa-onnx pytest pytest-asyncio
 pytest                      # protocol, audio, endpointing and the full satellite state machine
 ```
+
+`tests/test_voiceid.py` also runs enrolment and identification end to end over TCP when given
+recordings and a model (see the top of the file for `VOICEID_TEST_AUDIO` / `VOICEID_TEST_MODEL`).
 
 `scripts/fake_satellite.py` speaks the protocol from the command line, against a real Hermes:
 
@@ -248,4 +305,7 @@ python scripts/fake_satellite.py --host jetson.lan --id test --idle      # wait 
 | `supernova_satellite/prefix.py` | keeps the system prompt and tool list byte-identical across wakes |
 | `supernova_satellite/guard.py` | forces the turn after a hang-up to be silent; no hang-up after a question |
 | `supernova_satellite/spoken.py` | strips model reasoning from anything spoken |
-| `supernova_satellite/cli.py` | `hermes satellite setup` / `disable` |
+| `supernova_satellite/voiceid.py` | voice ID: model download, voiceprint store, matching, enrolment |
+| `supernova_satellite/enrol.py` | hand-off between `satellite enroll` and the gateway (request/status files) |
+| `supernova_satellite/cli.py` | `hermes satellite setup` / `disable` / `enroll` / `voices` / `forget` |
+| `scripts/eval_voiceid.py` | tune voice ID thresholds on your own recordings |

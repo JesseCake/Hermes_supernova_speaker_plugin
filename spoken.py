@@ -38,6 +38,10 @@ _HANGUP_TEXT = re.compile(
     re.DOTALL | re.IGNORECASE)
 
 
+# The voice-ID tag the plugin puts in front of a recognised person's message, if the model echoes it.
+_SPEAKER_TAG = re.compile(r"\[\s*Speaker\s*:[^\]\n]{0,60}\]\s*", re.IGNORECASE)
+
+
 def has_text_hangup(text: str) -> bool:
     """True when *text* contains the ``end_conversation`` call written out as text."""
     return bool(text) and _HANGUP_TEXT.search(text) is not None
@@ -60,5 +64,6 @@ def spoken_text(text: str) -> str:
     text = _REASONING_FENCE.sub(" ", text)
     text = _REASONING_LINES.sub(" ", text)
     text = _HANGUP_TEXT.sub(" ", text)
+    text = _SPEAKER_TAG.sub("", text)
     text = _SILENCE.sub("", text.strip())
     return re.sub(r"[ \t]{2,}", " ", text).strip()

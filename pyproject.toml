@@ -1,9 +1,10 @@
 [project]
 name = "hermes-supernova-satellite"
-version = "0.1.0"
+version = "0.2.0"
 description = "Hermes platform plugin for Supernova voice satellites"
 requires-python = ">=3.11"
 dependencies = [
     "numpy>=1.26",
     "onnxruntime>=1.17",
+    "sherpa-onnx>=2.0,<3",  # voice ID: speaker embeddings (bundles its own ONNX runtime)
 ]

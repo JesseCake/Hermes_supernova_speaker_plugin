@@ -3,6 +3,11 @@
 Run it under the profile that will talk to the speakers, e.g. ``voice satellite setup --voice
 ~/voices/me.onnx``. It writes the profile's config.yaml / .env through Hermes's own config writer,
 the same files ``hermes config set`` writes.
+
+``voice satellite enroll Jesse`` teaches voice ID a person's voice: the next wake of a speaker
+becomes an enrolment session (the speaker asks them to talk for ~20 s), run by the gateway, which
+owns the speakers; this command waits and shows progress. ``voices`` lists who is enrolled and
+``forget`` removes someone.
 """
 
 from __future__ import annotations
@@ -42,6 +47,18 @@ def register_cli(parser: argparse.ArgumentParser) -> None:
     p.add_argument("--no-slot", action="store_true", help="Don't pin llama-server slots")
     p.add_argument("-y", "--yes", action="store_true", help="Ask nothing; use flags and defaults")
     subs.add_parser("disable", help="Stop this profile listening for satellites")
+    e = subs.add_parser("enroll", aliases=["enrol"], help="Teach voice ID someone's voice through a speaker",
+                        description="Then wake a speaker (any, or --speaker) and talk naturally for about "
+                                    "20 seconds when it asks. The gateway must be running.")
+    e.add_argument("name", help="The person's name, as the agent should call them (e.g. Jesse)")
+    e.add_argument("--speaker", default="", help="Only this satellite (its id or name); default: any")
+    e.add_argument("--add", action="store_true",
+                   help="Add to this person's existing voiceprints instead of replacing them "
+                        "(e.g. to cover another room's speaker)")
+    e.add_argument("--wait", type=int, default=120, help="Seconds to wait for a wake (default 120)")
+    subs.add_parser("voices", help="List the people voice ID knows")
+    f = subs.add_parser("forget", help="Remove someone's voiceprints")
+    f.add_argument("name")
     parser.set_defaults(func=dispatch)
 
 
@@ -53,7 +70,125 @@ def dispatch(args: argparse.Namespace) -> int:
         _set(f"{PLATFORM_KEY}.enabled", False)
         print("Satellite listener off. Restart the gateway to apply.")
         return 0
-    print("usage: hermes satellite {setup,disable}  (see --help)")
+    if cmd in ("enroll", "enrol"):
+        return enroll(args)
+    if cmd == "voices":
+        return voices(args)
+    if cmd == "forget":
+        return forget(args)
+    print("usage: hermes satellite {setup,disable,enroll,voices,forget}  (see --help)")
+    return 1
+
+
+# ── voice ID ─────────────────────────────────────────────────────────────────
+
+
+def _satellite_dir() -> Path:
+    from hermes_constants import get_hermes_home
+
+    return get_hermes_home() / "supernova_satellite"
+
+
+def _voice_id_ready(cfg: dict) -> str:
+    """Why enrolment can't work in this profile, or "" if it can."""
+    plat = ((cfg.get("platforms") or {}).get("supernova_satellite") or {})
+    if not plat.get("enabled") and not (plat.get("extra") or {}).get("enabled"):
+        return ("this profile doesn't serve the speakers (run it under the voice profile, e.g. "
+                "`voice satellite enroll ...`, or run `satellite setup` first)")
+    vid = (plat.get("extra") or {}).get("voice_id")
+    if vid is False or (isinstance(vid, dict) and vid.get("enabled") is False):
+        return "voice ID is switched off (platforms.supernova_satellite.extra.voice_id.enabled: false)"
+    try:
+        import sherpa_onnx  # noqa: F401
+    except ImportError:
+        return "the sherpa-onnx package isn't installed in Hermes yet (restart the gateway, or reinstall the plugin)"
+    return ""
+
+
+def enroll(args: argparse.Namespace) -> int:
+    import time
+
+    from hermes_constants import get_hermes_home
+
+    from . import enrol
+    from .voiceid import person_id_for
+
+    problem = _voice_id_ready(_read_yaml(get_hermes_home() / "config.yaml"))
+    if problem:
+        print(f"Can't enroll: {problem}.")
+        return 1
+    name = args.name.strip()
+    try:
+        pid = person_id_for(name)
+    except ValueError as exc:
+        print(f"Can't enroll: {exc}.")
+        return 1
+    d = enrol.enrol_dir(get_hermes_home())
+    req = enrol.post_request(d, name, pid, speaker=args.speaker, replace=not args.add, wait_s=args.wait)
+    where = f"the {args.speaker} speaker" if args.speaker else "any speaker"
+    print(f"Wake {where} in the next {args.wait} seconds. It will ask {name} to talk for a while: "
+          f"talk naturally until it says that's enough.  (Ctrl-C to cancel)")
+    last, deadline = None, time.time() + args.wait
+    try:
+        while True:
+            status = enrol.read_status(d, req.id)
+            state = status.get("state")
+            if state == "waiting" and time.time() > deadline:
+                enrol.cancel(d, req.id)
+                print("No speaker woke in time. Nothing changed.")
+                return 1
+            if state == "recording":
+                line = (f"  Recording on {status.get('speaker', 'the speaker')}: "
+                        f"{status.get('speech_s', 0):.0f}/{status.get('target_s', 20):.0f} s of speech")
+                if line != last:
+                    print(line, flush=True)
+                    last = line
+                deadline = time.time() + 120  # the gateway ends a stalled session itself
+            elif state == "done":
+                print(f"✓ {name} enrolled ({status.get('prints')} voiceprints"
+                      f"{', ' + str(status.get('total_prints')) + ' in total' if args.add else ''}).")
+                for w in status.get("warnings") or []:
+                    print(f"  ! {w}")
+                print("  Voice ID uses it from the next utterance; no restart needed.")
+                return 0
+            elif state == "failed":
+                print(f"✗ Enrolment failed: {status.get('error', 'unknown error')}. Nothing changed.")
+                return 1
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        enrol.cancel(d, req.id)
+        print("\nCancelled.")
+        return 130
+    finally:
+        if enrol.read_status(d, req.id).get("state") in ("done", "failed"):
+            enrol.cleanup(d, req.id)
+
+
+def voices(args: argparse.Namespace) -> int:
+    from .voiceid import VoiceStore
+
+    people = VoiceStore(_satellite_dir() / "voices").people()
+    if not people:
+        print("Nobody is enrolled yet. Add someone with:  <profile> satellite enroll NAME")
+        return 0
+    for p in people:
+        print(f"  {p.name:20s} id={p.id:16s} {len(p.prints):3d} voiceprints  "
+              f"updated {str(p.meta.get('updated', '?'))[:16]}")
+    return 0
+
+
+def forget(args: argparse.Namespace) -> int:
+    from .voiceid import VoiceStore, person_id_for
+
+    store = VoiceStore(_satellite_dir() / "voices")
+    try:
+        pid = person_id_for(args.name)
+    except ValueError:
+        pid = args.name
+    if store.remove(pid):
+        print(f"✓ Forgot {args.name}'s voice.")
+        return 0
+    print(f"Nobody called {args.name!r} is enrolled (see: satellite voices).")
     return 1
 
 

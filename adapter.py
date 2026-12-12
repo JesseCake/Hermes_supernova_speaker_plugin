@@ -56,7 +56,12 @@ PLATFORM_HINT = (
     "end a turn without either calling end_conversation or asking a question. When in doubt, call "
     "end_conversation.\n"
     "Write your spoken reply BEFORE calling end_conversation. After it returns, answer with exactly "
-    "NO_REPLY so nothing is said twice.")
+    "NO_REPLY so nothing is said twice.\n\n"
+    "A message may start with [Speaker: Name]: that person was recognised by their voice, so you "
+    "know who you are talking to. Never read the tag aloud. Without it you don't know who is "
+    "speaking: don't guess a name.")
+
+SPEAKER_TAG = "[Speaker: {name}] "
 
 _MD = re.compile(r"[*_`#>~]|\[([^\]]*)\]\([^)]*\)")
 
@@ -148,10 +153,50 @@ class SupernovaSatelliteAdapter(BasePlatformAdapter):
             self._set_fatal_error("bind_failed", str(exc), retryable=True)
             return False
         self._loop = asyncio.get_running_loop()
+        self.server.voice = self._make_voice()
         self._mark_connected()
         self._wire_plugin_handlers(None)
         self._warm_greeting()
         return True
+
+    def _make_voice(self):
+        """Voice ID (``platforms.supernova_satellite.extra.voice_id``), or None when it's switched
+        off or its package isn't installed. Resolved here, inside the profile's scope, so the
+        voiceprints live in this profile's home: the same place ``<profile> satellite enroll`` uses."""
+        extra = getattr(self.config, "extra", None) or {}
+        cfg = extra.get("voice_id")
+        cfg = cfg if isinstance(cfg, dict) else {"enabled": cfg} if isinstance(cfg, bool) else {}
+        if cfg.get("enabled") is False:
+            return None
+        try:
+            import sherpa_onnx  # noqa: F401
+        except ImportError:
+            logger.warning("Supernova satellites: voice ID is off (the sherpa-onnx package isn't installed)")
+            return None
+        from hermes_constants import get_hermes_home
+
+        from . import voiceid
+        try:
+            service = voiceid.VoiceService(
+                get_hermes_home() / "supernova_satellite",
+                model_path=cfg.get("model_path") or None,
+                threshold=float(cfg.get("threshold", voiceid.DEFAULT_THRESHOLD)),
+                margin=float(cfg.get("margin", voiceid.DEFAULT_MARGIN)),
+                enrol_target_s=float(cfg.get("enrol_seconds", voiceid.ENROL_TARGET_S)))
+        except Exception:
+            logger.warning("Supernova satellites: voice ID could not start", exc_info=True)
+            return None
+        people = service.voice.people()
+        logger.info("Supernova satellites: voice ID on, %s (%s)",
+                    ", ".join(p.name for p in people) or "nobody enrolled yet", service.base)
+
+        def _warm():
+            try:
+                service.warm()
+            except Exception:
+                logger.warning("Supernova satellites: voice ID model failed to load", exc_info=True)
+        asyncio.get_running_loop().run_in_executor(None, _warm)
+        return service
 
     async def disconnect(self) -> None:
         self._mark_disconnected()
@@ -208,8 +253,13 @@ class SupernovaSatelliteAdapter(BasePlatformAdapter):
         return str(result.get("transcript") or "")
 
     async def on_utterance(self, ep: Endpoint, text: str, turn_token: str) -> None:
+        # The speaker stays the session's user (routing and the allowed-users list key on it); the
+        # person voice ID recognised is this message's author, which Hermes passes to memory.
         source = self.build_source(chat_id=ep.endpoint_id, chat_name=ep.name, chat_type="dm",
                                    user_id=ep.endpoint_id, user_name=ep.name, thread_id=ep.thread_id)
+        person = getattr(ep, "person", None)
+        if person is not None:
+            text = SPEAKER_TAG.format(name=person.name) + text
         channel_prompt = None
         if ep.announcement:
             channel_prompt = (f"This conversation started with you announcing on the speaker: "
@@ -217,6 +267,9 @@ class SupernovaSatelliteAdapter(BasePlatformAdapter):
         event = MessageEvent(text=text, message_type=MessageType.VOICE, source=source,
                              message_id=turn_token, timestamp=datetime.datetime.now(),
                              channel_prompt=channel_prompt)
+        if person is not None:
+            event.user_id, event.user_name = person.person_id, person.name
+            event.metadata["turn_author"] = {"id": person.person_id, "name": person.name, "is_bot": False}
         from gateway.platforms.helpers import sender_may_see_activity
         if not sender_may_see_activity(self, event):
             # The gateway would drop it without finishing the turn; tell the person instead of hanging.

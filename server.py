@@ -8,7 +8,7 @@ cancelling one. ``adapter.py`` provides the Hermes implementation; tests provide
 Per-endpoint lifecycle (unchanged from Supernova, so existing satellites work as they are):
 
     HELO            -> registered, idle
-    WAKE            -> new session: greeting (or announcement), then RDY0
+    WAKE            -> new session: greeting (or announcement, or a voice enrolment), then RDY0
     MIC1            -> mic open: audio gate opens, idle timer armed
     AUD0 + silence  -> THNK, transcribe, dispatch the turn
     turn finished   -> RDY0 (or CLOS if the agent ended the conversation)
@@ -20,6 +20,12 @@ Per-endpoint lifecycle (unchanged from Supernova, so existing satellites work as
 All outbound frames for an endpoint go through one ordered queue drained by a writer task.
 Producers never wait on the socket, so a slow speaker (the Atom Echo reads at playback speed)
 can't stall the agent, and a barge-in can discard speech that hasn't been sent yet.
+
+Voice ID (optional ``voice`` object, see ``voiceid.VoiceService``): each utterance is identified
+while it is transcribed, and ``Endpoint.person`` says who spoke (sticky within a conversation). A
+wake that claims a pending ``hermes satellite enroll`` request becomes an enrolment session instead:
+the speaker asks the person to talk, collects their audio (nothing goes to the agent), saves their
+voiceprints and closes.
 """
 
 from __future__ import annotations
@@ -76,6 +82,14 @@ class SatelliteHooks(Protocol):
 
 
 @dataclass
+class _Enrolment:
+    request: Any            # enrol.EnrolRequest
+    utterances: list = field(default_factory=list)
+    speech_s: float = 0.0
+    finished: bool = False
+
+
+@dataclass
 class _Out:
     tag: bytes
     payload: bytes = b""
@@ -102,6 +116,9 @@ class Endpoint:
     end_requested: bool = False
     announcement: str = ""  # what the current session opened with, if it was an announcement
     pending_announcements: collections.deque = field(default_factory=collections.deque)
+    person: Any = None  # voiceid.Match of whoever spoke the current turn, or None when unknown
+    speaker_track: Any = None  # voiceid.SpeakerTrack for the current conversation
+    enrolment: Optional[_Enrolment] = None
     _out: collections.deque = field(default_factory=collections.deque)
     _out_ready: asyncio.Event = field(default_factory=asyncio.Event)
     _writer_task: Optional[asyncio.Task] = None
@@ -113,9 +130,10 @@ class Endpoint:
 
 
 class SatelliteServer:
-    def __init__(self, hooks: SatelliteHooks, settings: ServerSettings, vad_factory=None):
+    def __init__(self, hooks: SatelliteHooks, settings: ServerSettings, vad_factory=None, voice=None):
         self.hooks, self.settings = hooks, settings
         self._vad_factory = vad_factory
+        self.voice = voice  # voiceid.VoiceService, or None for no voice ID
         self._endpoints: dict[str, Endpoint] = {}
         self._server: Optional[asyncio.base_events.Server] = None
         self._conn_tasks: set = set()
@@ -231,7 +249,22 @@ class SatelliteServer:
         ep.session_active, ep.listening, ep.end_requested = True, False, False
         ep.turn_token, ep.turn_audio, ep.turn_texts = None, False, []
         ep.endpointer.reset()
+        ep.person, ep.enrolment = None, None
+        ep.speaker_track = self.voice.new_track() if self.voice is not None else None
         text, ep.announcement = self.settings.greeting, ""
+        if not wake_payload and self.voice is not None:
+            request = None
+            try:
+                request = await asyncio.to_thread(self.voice.claim_enrolment, ep.endpoint_id, ep.name)
+            except Exception:
+                logger.warning("satellite %s: could not check for a voice enrolment", ep.endpoint_id,
+                               exc_info=True)
+            if request is not None:
+                ep.enrolment = _Enrolment(request)
+                text = self.voice.enrol_intro(request)
+                self.voice.report(request, "recording", speech_s=0.0, target_s=self.voice.enrol_target_s,
+                                  speaker=ep.name or ep.endpoint_id)
+                logger.info("satellite %s: voice enrolment for %s", ep.endpoint_id, request.name)
         if wake_payload:
             # Our own CALL comes back as a short token; anything else is announcement text from a
             # sender that put it straight into CALL (Supernova did; the Atom Echo truncates to 256 B).
@@ -246,6 +279,7 @@ class SatelliteServer:
 
     async def close_session(self, ep: Endpoint) -> None:
         self._cancel_idle(ep)
+        self._abandon_enrolment(ep, "the speaker closed before enough speech was recorded")
         was_active = ep.session_active
         ep.session_active, ep.listening = False, False
         ep.turn_token, ep.end_requested = None, False
@@ -278,11 +312,19 @@ class SatelliteServer:
 
     async def _utterance(self, ep: Endpoint, audio: np.ndarray) -> None:
         seq = ep.session_seq
+        if ep.enrolment is not None:
+            await self._enrol_utterance(ep, audio, seq)
+            return
+        identify = None
+        if self.voice is not None and ep.speaker_track is not None:
+            identify = asyncio.ensure_future(asyncio.to_thread(self.voice.identify, audio))
         try:
             text = (await self.hooks.transcribe(audio) or "").strip()
         except Exception:
             logger.warning("satellite %s: transcription failed", ep.endpoint_id, exc_info=True)
             text = ""
+        if identify is not None:
+            await self._note_speaker(ep, identify)
         if not ep.session_active or ep.session_seq != seq:
             return
         if not text or _HALLUCINATION.fullmatch(text):
@@ -302,6 +344,78 @@ class SatelliteServer:
         except Exception:
             logger.warning("satellite %s: dispatch failed", ep.endpoint_id, exc_info=True)
             await self.turn_finished(ep, token)
+
+    async def _note_speaker(self, ep: Endpoint, identify: "asyncio.Future") -> None:
+        """Who spoke this utterance (``ep.person``), sticky across short or unclear ones."""
+        try:
+            found, candidate, seconds = await identify
+        except Exception:
+            logger.warning("satellite %s: voice ID failed", ep.endpoint_id, exc_info=True)
+            return
+        before = ep.person
+        ep.person = ep.speaker_track.update(found, seconds)
+        if found is not None:
+            logger.info("satellite %s: speaker %s (score %.2f, +%.2f, %.1fs)%s", ep.endpoint_id,
+                        found.person_id, found.score, found.margin, seconds,
+                        "" if ep.person is found else f"; keeping {ep.person.person_id}")
+        elif candidate is not None:
+            logger.info("satellite %s: speaker unclear (best %s %.2f, +%.2f, %.1fs); %s", ep.endpoint_id,
+                        candidate.person_id, candidate.score, candidate.margin, seconds,
+                        f"keeping {before.person_id}" if before is not None else "unknown")
+
+    # ── voice enrolment ──────────────────────────────────────────────────────
+
+    async def _enrol_utterance(self, ep: Endpoint, audio: np.ndarray, seq: int) -> None:
+        enrolment, voice = ep.enrolment, self.voice
+        req = enrolment.request
+        if await asyncio.to_thread(voice.cancelled, req):
+            await self._finish_enrolment(ep, seq, failed="cancelled from the command line")
+            return
+        seconds = await asyncio.to_thread(voice.speech_seconds, audio)
+        if seconds >= 0.5:
+            enrolment.utterances.append(audio)
+            enrolment.speech_s += seconds
+        voice.report(req, "recording", speech_s=round(enrolment.speech_s, 1), target_s=voice.enrol_target_s,
+                     speaker=ep.name or ep.endpoint_id)
+        if enrolment.speech_s >= voice.enrol_target_s:
+            await self._finish_enrolment(ep, seq)
+            return
+        if not ep.session_active or ep.session_seq != seq:
+            return
+        await self.speak(ep, voice.enrol_prompt(enrolment.speech_s))
+        if ep.session_active and ep.session_seq == seq:
+            self.send(ep, P.RDY0)
+
+    async def _finish_enrolment(self, ep: Endpoint, seq: int, failed: str = "") -> None:
+        enrolment, voice = ep.enrolment, self.voice
+        req = enrolment.request
+        enrolment.finished = True
+        if failed:
+            voice.report(req, "failed", error=failed)
+            await self.speak(ep, "Okay, I've stopped learning your voice.")
+        else:
+            try:
+                result = await asyncio.to_thread(voice.finish_enrolment, req, enrolment.utterances,
+                                                 ep.endpoint_id)
+            except Exception as exc:
+                logger.warning("satellite %s: voice enrolment failed", ep.endpoint_id, exc_info=True)
+                voice.report(req, "failed", error=f"could not save the voiceprints: {exc}")
+                await self.speak(ep, "Sorry, something went wrong saving your voice.")
+            else:
+                voice.report(req, result.state, **result.info)
+                logger.info("satellite %s: voice enrolment for %s %s (%s)", ep.endpoint_id, req.name,
+                            result.state, result.info)
+                await self.speak(ep, result.spoken)
+        if ep.session_active and ep.session_seq == seq:
+            await self.close_session(ep)
+
+    def _abandon_enrolment(self, ep: Endpoint, reason: str) -> None:
+        enrolment = ep.enrolment
+        if enrolment is not None and not enrolment.finished:
+            enrolment.finished = True
+            with contextlib.suppress(Exception):
+                self.voice.report(enrolment.request, "failed", error=reason)
+        ep.enrolment = None
 
     async def _slow_notices(self, ep: Endpoint, token: str) -> None:
         """Supernova's slow-response notice: say something while the agent is still silent, and
@@ -453,6 +567,7 @@ class SatelliteServer:
                 writer.close()
 
     async def _teardown(self, ep: Endpoint) -> None:
+        self._abandon_enrolment(ep, "the speaker disconnected")
         if ep.turn_token is not None:
             with contextlib.suppress(Exception):
                 await self.hooks.on_interrupt(ep)
