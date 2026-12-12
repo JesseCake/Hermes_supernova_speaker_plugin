@@ -435,3 +435,11 @@ the file for `VOICEID_TEST_AUDIO`, `VOICEID_TEST_MODEL` and `VOICEID_TEST_VAD`).
 | `scripts/eval_voiceid.py` | Tune voice ID thresholds on your own recordings |
 
 Not ported from Supernova yet: relay sessions (handing a conversation between agents).
+
+## Licence
+
+MIT: see [LICENSE](LICENSE).
+
+This covers the plugin's own code. Piper, the voice ID model (downloaded from the sherpa-onnx
+releases) and any Piper voices you use are installed separately and keep their own licences.
+Recent Piper releases are GPL-3.0, so check that licence before bundling Piper with this plugin.
