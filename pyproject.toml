@@ -6,5 +6,7 @@ requires-python = ">=3.11"
 dependencies = [
     "numpy>=1.26",
     "onnxruntime>=1.17",
-    "sherpa-onnx>=2.0,<3",  # voice ID: speaker embeddings (bundles its own ONNX runtime)
+    # voice ID: speaker embeddings. Loose on purpose: Hermes pins sherpa-onnx itself (its [wake]
+    # extra, currently ==1.13.8) and a stricter range here makes the environment unbuildable.
+    "sherpa-onnx>=1.12",
 ]
