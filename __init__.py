@@ -65,6 +65,11 @@ def register(ctx) -> None:
     except Exception:
         logger.warning("Supernova satellites: failed to register end_conversation", exc_info=True)
     try:
+        from .tools import hangup_written_as_text
+        ctx.register_hook("transform_llm_output", hangup_written_as_text)
+    except Exception:
+        logger.warning("Supernova satellites: failed to register the text hang-up fallback", exc_info=True)
+    try:
         from .cues import on_tool_start
         ctx.register_hook("on_tool_start", on_tool_start)
     except Exception:

@@ -243,7 +243,7 @@ python scripts/fake_satellite.py --host jetson.lan --id test --idle      # wait 
 | `supernova_satellite/audio.py` | Resampling and decoding to 16 kHz int16 |
 | `supernova_satellite/adapter.py` | The Hermes `BasePlatformAdapter` |
 | `supernova_satellite/tts_stream.py` | `satellite_sentences`: sentence-at-a-time speech for non-streaming TTS providers |
-| `supernova_satellite/tools.py` | `end_conversation` |
+| `supernova_satellite/tools.py` | `end_conversation`; also hangs up when the model writes the call as text (`<end_conversation>`) |
 | `supernova_satellite/cues.py` | short spoken cues while tools run |
 | `supernova_satellite/prefix.py` | keeps the system prompt and tool list byte-identical across wakes |
 | `supernova_satellite/guard.py` | forces the turn after a hang-up to be silent; no hang-up after a question |

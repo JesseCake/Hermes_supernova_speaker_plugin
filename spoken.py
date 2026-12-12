@@ -25,6 +25,30 @@ _REASONING_LINES = re.compile(r"💭[^\n]*(?:\n[ \t]*(?:>|-#)[^\n]*)*")
 # or trailing a reply on their own line.
 _SILENCE = re.compile(r"(?:^|\n)\W*(?:\[SILENT\]|SILENT|NO[_ ]REPLY)\W*\Z", re.IGNORECASE)
 
+# The hang-up written as text instead of a real tool call (small/heavily quantised models sometimes
+# emit the call in a form llama-server's parser doesn't recognise): ``<end_conversation>``,
+# ``<end_conversation/>``, ``<tool_call>{"name": "end_conversation"...}</tool_call>``,
+# ``<function=end_conversation></function>``, ``end_conversation()``, ``[end_conversation]``.
+_HANGUP_TEXT = re.compile(
+    r"<tool_call>(?:(?!</tool_call>).)*?end_conversation.*?(?:</tool_call>|\Z)"
+    r"|<function=end_conversation>(?:\s*</function>)?"
+    r"|</?\s*end_conversation\s*/?>"
+    r"|\[\s*end_conversation\s*\]"
+    r"|`?\bend_conversation\s*\(\s*(?:\{\s*\})?\s*\)`?",
+    re.DOTALL | re.IGNORECASE)
+
+
+def has_text_hangup(text: str) -> bool:
+    """True when *text* contains the ``end_conversation`` call written out as text."""
+    return bool(text) and _HANGUP_TEXT.search(text) is not None
+
+
+def strip_text_hangup(text: str) -> str:
+    """*text* without any text-form ``end_conversation`` call."""
+    if not text:
+        return text
+    return re.sub(r"[ \t]{2,}", " ", _HANGUP_TEXT.sub(" ", text)).strip()
+
 
 def spoken_text(text: str) -> str:
     """*text* with every reasoning block removed; "" when nothing speakable is left."""
@@ -35,5 +59,6 @@ def spoken_text(text: str) -> str:
     text = _UNCLOSED.sub(" ", text)
     text = _REASONING_FENCE.sub(" ", text)
     text = _REASONING_LINES.sub(" ", text)
+    text = _HANGUP_TEXT.sub(" ", text)
     text = _SILENCE.sub("", text.strip())
     return re.sub(r"[ \t]{2,}", " ", text).strip()

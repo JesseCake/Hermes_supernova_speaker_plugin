@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import logging
 import weakref
-from typing import Any
+from typing import Any, Optional
+
+logger = logging.getLogger(__name__)
 
 PLATFORM = "supernova_satellite"
 TOOLSET = "supernova_satellite"
@@ -39,6 +42,27 @@ def end_conversation(args: dict | None = None, **_: Any) -> str:
                                        "speaker is closing. End your turn now by replying with exactly "
                                        "NO_REPLY. Do not repeat, rephrase or add anything."})
     return json.dumps({"success": False, "error": "That speaker is no longer connected."})
+
+
+def hangup_written_as_text(response_text: str = "", platform: str = "", **_: Any) -> Optional[str]:
+    """``transform_llm_output``: the model wrote the call as text (``...<end_conversation>``) instead
+    of calling the tool. Hang up anyway, and return the reply without it: the rewrite is what Hermes
+    stores, so later turns don't see (and copy) the text form."""
+    from .guard import ends_with_question
+    from .spoken import has_text_hangup, strip_text_hangup
+
+    if str(platform or "") != PLATFORM or not has_text_hangup(response_text or ""):
+        return None
+    cleaned = strip_text_hangup(response_text)
+    if not ends_with_question(cleaned):
+        from gateway.session_context import get_session_env
+
+        chat_id = get_session_env("HERMES_SESSION_CHAT_ID", "")
+        if chat_id and any(adapter.request_end(chat_id) for adapter in list(ADAPTERS)):
+            logger.info("satellite %s: end_conversation written as text; hanging up", chat_id)
+        else:
+            logger.warning("end_conversation written as text, but no live speaker session to hang up")
+    return cleaned or "Goodbye."
 
 
 def register_tools(ctx) -> None:
